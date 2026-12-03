@@ -27,7 +27,7 @@ export const Button: React.FC<ButtonProps> = ({
   const baseStyles = 'inline-flex items-center justify-center font-medium transition-all duration-300 rounded-lg outline-none focus:ring-2 focus:ring-accent-blue/50 disabled:opacity-50 disabled:pointer-events-none'
   
   const variants = {
-    primary: 'bg-gradient-to-r from-accent-blue to-accent-purple text-white hover:opacity-90 shadow-lg shadow-accent-blue/10 hover:shadow-accent-blue/20 transform hover:-translate-y-0.5',
+    primary: 'bg-gradient-to-r from-accent-blue to-accent-purple text-on-accent hover:opacity-90 shadow-lg shadow-accent-blue/10 hover:shadow-accent-blue/20 transform hover:-translate-y-0.5',
     secondary: 'bg-white/5 border border-border-subtle text-white hover:bg-white/10 hover:border-white/20',
     outline: 'border border-accent-blue/30 text-accent-blue hover:bg-accent-blue/5 bg-transparent',
     ghost: 'text-text-dim hover:text-white hover:bg-white/5',

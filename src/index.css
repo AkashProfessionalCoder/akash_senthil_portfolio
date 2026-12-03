@@ -370,3 +370,17 @@
     transition: none;
   }
 }
+
+/* Theme toggle reveal (see toggleThemeWithTransition in src/core/theme/theme.ts) */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+[data-theme-switching],
+[data-theme-switching] *,
+[data-theme-switching] *::before,
+[data-theme-switching] *::after {
+  transition: none !important;
+}

@@ -4,6 +4,7 @@ import { Menu, X, FileText, Code } from 'lucide-react'
 import { useUIStore } from '@app/store/uiStore'
 import { appConfig } from '@app/config/appConfig'
 import { ScrollProgressBar } from '@shared/components/common/ScrollProgressBar'
+import { ThemeToggle } from '@shared/components/common/ThemeToggle'
 
 export const Navbar: React.FC = () => {
   const activeSection = useUIStore((state) => state.activeSection)
@@ -71,6 +72,7 @@ export const Navbar: React.FC = () => {
 
         {/* Action Buttons */}
         <div className="hidden md:flex items-center space-x-4">
+          <ThemeToggle className="p-1.5" />
           <button
             onClick={toggleTerminal}
             className="flex items-center space-x-1.5 px-3 py-1.5 text-xs font-mono text-accent-blue border border-accent-blue/30 rounded bg-accent-blue/5 hover:bg-accent-blue/10 transition-colors"
@@ -82,7 +84,7 @@ export const Navbar: React.FC = () => {
           <a
             href={appConfig.resumeUrl}
             download
-            className="flex items-center space-x-2 px-4 py-2 rounded-lg text-sm bg-gradient-to-r from-accent-blue to-accent-purple font-semibold hover:opacity-90 shadow-lg shadow-accent-blue/10 transition-all duration-300 transform hover:-translate-y-0.5"
+            className="flex items-center space-x-2 px-4 py-2 rounded-lg text-sm text-on-accent bg-gradient-to-r from-accent-blue to-accent-purple font-semibold hover:opacity-90 shadow-lg shadow-accent-blue/10 transition-all duration-300 transform hover:-translate-y-0.5"
           >
             <FileText size={16} />
             <span>Resume ↓</span>
@@ -91,6 +93,7 @@ export const Navbar: React.FC = () => {
 
         {/* Mobile Hamburger Trigger */}
         <div className="md:hidden flex items-center space-x-3">
+          <ThemeToggle />
           <button
             onClick={toggleTerminal}
             aria-label="Open terminal"
@@ -139,7 +142,7 @@ export const Navbar: React.FC = () => {
               <a
                 href={appConfig.resumeUrl}
                 download
-                className="flex items-center justify-center space-x-2 w-full py-3 rounded-lg bg-gradient-to-r from-accent-blue to-accent-purple font-semibold text-center text-sm shadow-md"
+                className="flex items-center justify-center space-x-2 w-full py-3 rounded-lg text-on-accent bg-gradient-to-r from-accent-blue to-accent-purple font-semibold text-center text-sm shadow-md"
               >
                 <FileText size={18} />
                 <span>Download Resume</span>

@@ -184,6 +184,7 @@ export const TerminalModal: React.FC = () => {
             exit={{ opacity: 0, scale: 0.95, y: 15 }}
             transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
             onClick={handleTerminalClick}
+            data-theme="dark"
             className="w-full max-w-2xl h-[450px] terminal-window flex flex-col z-50 text-left select-text"
           >
             {/* Terminal Window Header Bar */}
