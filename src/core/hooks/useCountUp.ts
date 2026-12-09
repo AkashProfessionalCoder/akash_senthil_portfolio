@@ -10,7 +10,7 @@ interface CountTarget {
 }
 
 /**
- * Splits a leading numeric portion out of a stat string like '3.8+ Years' or
+ * Splits a leading numeric portion out of a stat string like '4+ Years' or
  * '100%' into its pieces, so the number can be animated while the rest of
  * the string stays put. Returns null for strings with no leading number
  * ('Open Source', 'Public Speaker', 'Enterprise') - callers fall back to

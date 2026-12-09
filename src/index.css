@@ -19,26 +19,134 @@
   --color-terminal-bar: #1e1f29;
   --color-terminal-bg: #090a10;
   --color-text-dim: #94a3b8;
-  
+  --color-on-accent: #ffffff;
+
   --animate-pulse-slow: pulse 4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
   --animate-glow: glow 2s ease-in-out infinite alternate;
+}
+
+/*
+ * Theming. Dark is the default (the @theme values above). Light mode is the
+ * data-theme="light" attribute the head script in index.html and theme.ts set
+ * on <html>. Besides the site's own tokens, it remaps Tailwind's built-in
+ * palette variables: components use text-white / text-slate-* / bg-white/5
+ * directly, and Tailwind v4 compiles those to var(--color-white) etc., so
+ * remapping the variables flips them all without touching the components.
+ * "white" here means foreground ink.
+ *
+ * The [data-theme='dark'] block exists so an element inside a light page can
+ * opt back into dark for its subtree (the terminal window does this). These
+ * rules are unlayered on purpose: they must beat Tailwind's @layer theme.
+ */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --color-bg-primary: #050508;
+  --color-bg-secondary: #0d0e15;
+  --color-bg-card: rgba(17, 18, 27, 0.65);
+  --color-border-subtle: rgba(255, 255, 255, 0.07);
+  --color-border-glow: rgba(255, 255, 255, 0.15);
+  --color-accent-blue: #0ea5e9;
+  --color-accent-purple: #a855f7;
+  --color-accent-emerald: #10b981;
+  --color-accent-amber: #f59e0b;
+  --color-text-dim: #94a3b8;
+
+  --color-text-base: #f8fafc;
+  --color-bg-card-hover: rgba(20, 22, 33, 0.85);
+  --color-scrollbar-track: #050508;
+  --color-scrollbar-thumb: #1e293b;
+  --color-scrollbar-thumb-hover: #334155;
+  --color-grid-line: rgba(255, 255, 255, 0.02);
+  --color-cursor-label-text: #050508;
+  --shadow-glass-ambient: rgba(0, 0, 0, 0.37);
+  --shadow-glass-hover: rgba(14, 165, 233, 0.08);
+
+  --color-white: #fff;
+  --color-slate-100: oklch(96.8% 0.007 247.896);
+  --color-slate-200: oklch(92.9% 0.013 255.508);
+  --color-slate-300: oklch(86.9% 0.022 252.894);
+  --color-slate-400: oklch(70.4% 0.04 256.788);
+  --color-slate-500: oklch(55.4% 0.046 257.417);
+  --color-slate-600: oklch(44.6% 0.043 257.281);
+  --color-slate-900: oklch(20.8% 0.042 265.755);
+  --color-sky-400: oklch(74.6% 0.16 232.661);
+  --color-sky-950: oklch(29.3% 0.066 243.157);
+  --color-teal-400: oklch(77.7% 0.152 181.912);
+  --color-teal-950: oklch(27.7% 0.046 192.524);
+  --color-blue-400: oklch(70.7% 0.165 254.624);
+  --color-blue-950: oklch(28.2% 0.091 267.935);
+  --color-emerald-400: oklch(76.5% 0.177 163.223);
+  --color-emerald-950: oklch(26.2% 0.051 172.552);
+  --color-cyan-400: oklch(78.9% 0.154 211.53);
+  --color-cyan-950: oklch(30.2% 0.056 229.695);
+  --color-purple-400: oklch(71.4% 0.203 305.504);
+  --color-purple-950: oklch(29.1% 0.149 302.717);
+  --color-indigo-950: oklch(25.7% 0.09 281.288);
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --color-bg-primary: #f8fafc;
+  --color-bg-secondary: #eef1f6;
+  --color-bg-card: rgba(255, 255, 255, 0.7);
+  --color-border-subtle: rgba(15, 23, 42, 0.08);
+  --color-border-glow: rgba(15, 23, 42, 0.18);
+  --color-accent-blue: #0284c7;
+  --color-accent-purple: #9333ea;
+  --color-accent-emerald: #059669;
+  --color-accent-amber: #b45309;
+  --color-text-dim: #475569;
+
+  --color-text-base: #0f172a;
+  --color-bg-card-hover: rgba(255, 255, 255, 0.92);
+  --color-scrollbar-track: #eef1f6;
+  --color-scrollbar-thumb: #cbd2e0;
+  --color-scrollbar-thumb-hover: #a8b1c5;
+  --color-grid-line: rgba(15, 23, 42, 0.045);
+  --color-cursor-label-text: #f8fafc;
+  --shadow-glass-ambient: rgba(15, 23, 42, 0.1);
+  --shadow-glass-hover: rgba(2, 132, 199, 0.12);
+
+  --color-white: oklch(20.8% 0.042 265.755);
+  --color-slate-100: oklch(20.8% 0.042 265.755);
+  --color-slate-200: oklch(27.9% 0.041 260.031);
+  --color-slate-300: oklch(37.2% 0.044 257.287);
+  --color-slate-400: oklch(44.6% 0.043 257.281);
+  --color-slate-500: oklch(55.4% 0.046 257.417);
+  --color-slate-600: oklch(70.4% 0.04 256.788);
+  --color-slate-900: oklch(96.8% 0.007 247.896);
+  --color-sky-400: oklch(50% 0.134 242.749);
+  --color-sky-950: oklch(95.1% 0.026 236.824);
+  --color-teal-400: oklch(51.1% 0.096 186.391);
+  --color-teal-950: oklch(95.3% 0.051 180.801);
+  --color-blue-400: oklch(48.8% 0.243 264.376);
+  --color-blue-950: oklch(93.2% 0.032 255.585);
+  --color-emerald-400: oklch(50.8% 0.118 165.612);
+  --color-emerald-950: oklch(95% 0.052 163.051);
+  --color-cyan-400: oklch(52% 0.105 223.128);
+  --color-cyan-950: oklch(95.6% 0.045 203.388);
+  --color-purple-400: oklch(49.6% 0.265 301.924);
+  --color-purple-950: oklch(94.6% 0.033 307.174);
+  --color-indigo-950: oklch(93% 0.034 272.788);
 }
 
 /* Base styles override */
 @layer base {
   html, body {
     background-color: var(--color-bg-primary);
-    color: #f8fafc;
+    color: var(--color-text-base);
     font-family: var(--font-sans);
     scroll-behavior: smooth;
     overflow-x: hidden;
+    transition: background-color 0.3s ease, color 0.3s ease;
   }
 
   h1, h2, h3, h4, h5, h6 {
     font-family: var(--font-display);
     font-weight: 600;
     letter-spacing: -0.02em;
-    color: #f8fafc;
+    color: var(--color-text-base);
   }
 }
 
@@ -48,7 +156,7 @@
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--color-border-subtle);
-  box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
+  box-shadow: 0 8px 32px 0 var(--shadow-glass-ambient);
 }
 
 .glass-panel-hover {
@@ -56,9 +164,9 @@
 }
 
 .glass-panel-hover:hover {
-  border-color: rgba(255, 255, 255, 0.15);
-  box-shadow: 0 12px 40px 0 rgba(14, 165, 233, 0.08);
-  background: rgba(20, 22, 33, 0.85);
+  border-color: var(--color-border-glow);
+  box-shadow: 0 12px 40px 0 var(--shadow-glass-hover);
+  background: var(--color-bg-card-hover);
   transform: translateY(-2px);
 }
 
@@ -98,24 +206,24 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #050508;
+  background: var(--color-scrollbar-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #1e293b;
+  background: var(--color-scrollbar-thumb);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+  background: var(--color-scrollbar-thumb-hover);
 }
 
 /* Grid overlay background */
 .grid-bg {
   background-size: 40px 40px;
   background-image: 
-    linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+    linear-gradient(to right, var(--color-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--color-grid-line) 1px, transparent 1px);
 }
 
 .radial-fade {
@@ -232,7 +340,7 @@
   height: 25px;
   border-radius: 140px;
   background: var(--color-accent-blue);
-  color: #050508;
+  color: var(--color-cursor-label-text);
   font: 600 11px/1 var(--font-mono);
   text-transform: uppercase;
   white-space: nowrap;
@@ -261,4 +369,18 @@
   .site-cursor__label {
     transition: none;
   }
+}
+
+/* Theme toggle reveal (see toggleThemeWithTransition in src/core/theme/theme.ts) */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+[data-theme-switching],
+[data-theme-switching] *,
+[data-theme-switching] *::before,
+[data-theme-switching] *::after {
+  transition: none !important;
 }
