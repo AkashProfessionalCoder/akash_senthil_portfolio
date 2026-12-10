@@ -14,7 +14,7 @@ export class StaticPortfolioDataSource implements PortfolioDataSource {
         tagline: 'I ship Flutter apps that scale — 10+ live on the App Store and Play Store.',
         skillsHighlight: ['Flutter', 'Mobile Architecture', 'CI/CD', 'Performance Engineering'],
         stats: [
-          { label: 'Experience', value: '3.8+ Years' },
+          { label: 'Experience', value: '4+ Years' },
           { label: 'Production Apps Shipped', value: '10+' },
           { label: 'Contributions', value: 'Open Source' },
           { label: 'Community', value: 'Public Speaker' },
@@ -29,7 +29,7 @@ export class StaticPortfolioDataSource implements PortfolioDataSource {
         },
         {
           id: 'stat-2',
-          value: '3.8+',
+          value: '4+',
           label: 'Years Experience',
           subtitle: 'In mobile engineering, architectural design, and automation.',
         },

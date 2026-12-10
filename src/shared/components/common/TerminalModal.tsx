@@ -87,7 +87,7 @@ export const TerminalModal: React.FC = () => {
       case 'experience':
         response = (
           <div className="space-y-1 text-slate-300">
-            <p className="font-bold text-white">3.8+ Years Mobile Engineering Experience</p>
+            <p className="font-bold text-white">4+ Years Mobile Engineering Experience</p>
             <p>• Software Engineer at 9x Technology L.L.C (2026 - Present)</p>
             <p>• Product Engineer at Samaaro (2024 - 2026)</p>
             <p>• Mobile Engineer at WHY Global Services (2022 - 2024)</p>
@@ -184,6 +184,7 @@ export const TerminalModal: React.FC = () => {
             exit={{ opacity: 0, scale: 0.95, y: 15 }}
             transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
             onClick={handleTerminalClick}
+            data-theme="dark"
             className="w-full max-w-2xl h-[450px] terminal-window flex flex-col z-50 text-left select-text"
           >
             {/* Terminal Window Header Bar */}

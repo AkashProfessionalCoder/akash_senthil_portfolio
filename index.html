@@ -10,6 +10,15 @@
     <link rel="manifest" href="/site.webmanifest" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#050508" />
+    <!-- Applies a saved light-theme choice before first paint (dark is the default). Keep in sync with src/core/theme/theme.ts. -->
+    <script>
+      try {
+        if (localStorage.getItem('theme') === 'light') {
+          document.documentElement.setAttribute('data-theme', 'light');
+          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#f8fafc');
+        }
+      } catch (e) {}
+    </script>
     <title>Akash Senthil | Software Engineer & Flutter Developer</title>
     <meta name="description" content="Personal engineering portfolio of Akash Senthil, Software Engineer &amp; Flutter Developer specializing in Clean Architecture, production mobile applications, CI/CD automation, and scalable systems." />
     <meta name="keywords" content="Akash Senthil, Software Engineer, Flutter Developer, Mobile Engineer, Namma Flutter, Flutter Chennai, Dart, Clean Architecture, CI/CD, Fastlane, Shorebird, React, TypeScript" />
