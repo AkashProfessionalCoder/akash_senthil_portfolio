@@ -1391,6 +1391,15 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     options.onPiecesChange?.(pieces.length)
   }
 
+  // The grab handle's hand icon, on a 24 by 24 grid.
+  const GRAB_ICON = [
+    'M18 11.5V9a2 2 0 0 0-2-2a2 2 0 0 0-2 2v1.4',
+    'M14 10V8a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2',
+    'M10 9.9V9a2 2 0 0 0-2-2a2 2 0 0 0-2 2v5',
+    'M6 14a2 2 0 0 0-2-2a2 2 0 0 0-2 2',
+    'M18 11a2 2 0 1 1 4 0v3a8 8 0 0 1-8 8h-4a8 8 0 0 1-8-8 2 2 0 1 1 4 0',
+  ].map((d) => new Path2D(d))
+
   // Knife trail points, in CSS pixels, with the time they were added.
   const trailPoints: { x: number; y: number; t: number }[] = []
 
@@ -1410,18 +1419,19 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       trailCtx.shadowBlur = 10
       trailCtx.fillStyle = 'rgba(255, 255, 255, 0.92)'
       trailCtx.beginPath()
-      trailCtx.arc(x, y, 15, 0, Math.PI * 2)
+      trailCtx.arc(x, y, 18, 0, Math.PI * 2)
       trailCtx.fill()
       trailCtx.shadowBlur = 0
-      // Six grip dots, like a drag handle.
-      trailCtx.fillStyle = 'rgba(31, 58, 44, 0.85)'
-      for (const gx of [-3.5, 3.5]) {
-        for (const gy of [-5, 0, 5]) {
-          trailCtx.beginPath()
-          trailCtx.arc(x + gx, y + gy, 1.7, 0, Math.PI * 2)
-          trailCtx.fill()
-        }
-      }
+      // A grabbing hand (the outline of Lucide's "grab" icon, ISC licence).
+      trailCtx.save()
+      trailCtx.translate(x - 10.5, y - 10.5)
+      trailCtx.scale(0.875, 0.875)
+      trailCtx.strokeStyle = 'rgba(31, 58, 44, 0.95)'
+      trailCtx.lineWidth = 2
+      trailCtx.lineCap = 'round'
+      trailCtx.lineJoin = 'round'
+      for (const d of GRAB_ICON) trailCtx.stroke(d)
+      trailCtx.restore()
     }
 
     const life = 0.22
