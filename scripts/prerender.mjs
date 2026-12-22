@@ -26,7 +26,7 @@ const EXTRA_ROUTES = [
     url: '/playground/melon-jelly',
     title: 'Melon Jelly · Playground | Akash Senthil',
     description:
-      'An interactive 3D jelly watermelon slice: spin it, poke it until it wobbles, and slice it into pieces. A WebGL playground experiment by Akash Senthil.',
+      'An interactive 3D jelly watermelon slice: spin it, poke it until it wobbles, and cut it into pieces with a knife. A WebGL playground experiment by Akash Senthil.',
   },
 ]
 

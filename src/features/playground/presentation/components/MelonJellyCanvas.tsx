@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import { createMelonJellyScene, type MelonJellyScene } from '../three/melonJellyScene'
 
 interface MelonJellyCanvasProps {
-  sliced: boolean
-  onToggleRequest: () => void
+  /** Bump this number to put the jelly back together. */
+  resetCount: number
   onFirstInteraction: () => void
+  onPiecesChange: (count: number) => void
 }
 
 const supportsWebGL = () => {
@@ -19,15 +20,16 @@ const supportsWebGL = () => {
 // Loaded lazily (see MelonJellyPage), so three.js stays out of the main
 // bundle and is only fetched by people who open the experiment. Never
 // rendered during prerendering: the server outputs the Suspense fallback.
-export default function MelonJellyCanvas({ sliced, onToggleRequest, onFirstInteraction }: MelonJellyCanvasProps) {
+export default function MelonJellyCanvas({ resetCount, onFirstInteraction, onPiecesChange }: MelonJellyCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const sceneRef = useRef<MelonJellyScene | null>(null)
-  const callbacksRef = useRef({ onToggleRequest, onFirstInteraction })
+  const callbacksRef = useRef({ onFirstInteraction, onPiecesChange })
+  const lastResetRef = useRef(resetCount)
   const [failed, setFailed] = useState(() => !supportsWebGL())
 
   useEffect(() => {
-    callbacksRef.current = { onToggleRequest, onFirstInteraction }
-  }, [onToggleRequest, onFirstInteraction])
+    callbacksRef.current = { onFirstInteraction, onPiecesChange }
+  }, [onFirstInteraction, onPiecesChange])
 
   useEffect(() => {
     const container = containerRef.current
@@ -35,8 +37,8 @@ export default function MelonJellyCanvas({ sliced, onToggleRequest, onFirstInter
     let scene: MelonJellyScene | null = null
     try {
       scene = createMelonJellyScene(container, {
-        onToggleRequest: () => callbacksRef.current.onToggleRequest(),
         onFirstInteraction: () => callbacksRef.current.onFirstInteraction(),
+        onPiecesChange: (count) => callbacksRef.current.onPiecesChange(count),
         reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
       })
     } catch {
@@ -53,8 +55,10 @@ export default function MelonJellyCanvas({ sliced, onToggleRequest, onFirstInter
   }, [failed])
 
   useEffect(() => {
-    sceneRef.current?.setSliced(sliced)
-  }, [sliced])
+    if (resetCount === lastResetRef.current) return
+    lastResetRef.current = resetCount
+    sceneRef.current?.reset()
+  }, [resetCount])
 
   if (failed) {
     return (

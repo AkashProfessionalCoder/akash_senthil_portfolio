@@ -2,25 +2,30 @@ import * as THREE from 'three'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js'
 
-// A glossy jelly watermelon wedge that spins, wobbles and slices apart.
+// A glossy jelly watermelon wedge that you spin, poke and cut with a knife.
 //
-// Everything is built in code: the wedge is an extruded circular sector whose
-// colour bands (red flesh, cream, lime, striped rind) are painted per pixel
-// from the distance to the wedge's apex, so the whole slice and every piece
-// it splits into share one colour field and line up exactly. The wobble is a
-// set of damped springs (twist, shear, squash) that a few lines injected into
+// Everything is built in code. Every piece of jelly is a convex outline in
+// one shared "shape space" (the flat plane of the original wedge), extruded
+// into a rounded slab. The colour bands (red flesh, cream, lime, striped
+// rind) are painted per pixel from the distance to the wedge's apex in that
+// space, so wherever you cut, the inside of each piece shows the right
+// layers and the pieces still line up. A knife swipe becomes a vertical
+// plane; each piece it crosses is clipped into two convex halves, which are
+// rebuilt as slabs and nudged apart. The wobble is a set of damped springs
+// (twist, shear, squash) that a few lines injected into
 // MeshPhysicalMaterial's vertex shader turn into a jelly-like deformation.
 
 export interface MelonJellyScene {
-  setSliced: (sliced: boolean) => void
+  /** Puts the wedge back together in one piece. */
+  reset: () => void
   dispose: () => void
 }
 
 export interface MelonJellyOptions {
-  /** Called when the user double-taps the jelly, to toggle sliced/whole. */
-  onToggleRequest?: () => void
-  /** Called once on the first drag or tap, e.g. to fade out a hint. */
+  /** Called once on the first drag, swipe or tap, e.g. to fade out a hint. */
   onFirstInteraction?: () => void
+  /** Called whenever the number of pieces changes. */
+  onPiecesChange?: (count: number) => void
   reducedMotion?: boolean
 }
 
@@ -29,19 +34,24 @@ const RADIUS = 2.15
 const SPAN = THREE.MathUtils.degToRad(74)
 const A0 = -SPAN / 2
 const A1 = SPAN / 2
-const BEVEL = 0.18
-const CORE_DEPTH = 0.56
-const HEIGHT = CORE_DEPTH + BEVEL * 2
-const TIP_RADIUS = 1.15
-const RIND_PIECES = 3
+const HEIGHT = 0.92
+const MAX_BEVEL = 0.18
+const FILLET = 0.2
+const APEX_FILLET = 0.34
+
+const MAX_PIECES = 32
+// A cut that would leave a piece narrower than this is ignored for that piece.
+const MIN_PIECE_WIDTH = 0.16
+const MIN_PIECE_AREA = 0.04
+// How far the two sides of a cut slide apart.
+const CUT_GAP = 0.13
 
 const BACKGROUND = '#f1f0ec'
 
-// ---------------------------------------------------------------------------
-// Geometry
+type Outline = THREE.Vector2[]
 
-const FILLET = 0.2
-const APEX_FILLET = 0.34
+// ---------------------------------------------------------------------------
+// Outlines (2D, shape space)
 
 function arcPoints(r: number, from: number, to: number, segments: number) {
   const pts: THREE.Vector2[] = []
@@ -50,6 +60,133 @@ function arcPoints(r: number, from: number, to: number, segments: number) {
     pts.push(new THREE.Vector2(Math.cos(a) * r, Math.sin(a) * r))
   }
   return pts
+}
+
+// The whole wedge: apex at the origin, rind along the arc.
+function wedgeOutline(): Outline {
+  return [new THREE.Vector2(0, 0), ...arcPoints(RADIUS, A0, A1, 96)]
+}
+
+function outlineArea(poly: Outline) {
+  let a = 0
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i]
+    const q = poly[(i + 1) % poly.length]
+    a += p.x * q.y - q.x * p.y
+  }
+  return a / 2
+}
+
+function outlineCentroid(poly: Outline) {
+  let a = 0
+  let x = 0
+  let y = 0
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i]
+    const q = poly[(i + 1) % poly.length]
+    const c = p.x * q.y - q.x * p.y
+    a += c
+    x += (p.x + q.x) * c
+    y += (p.y + q.y) * c
+  }
+  return a === 0 ? poly[0].clone() : new THREE.Vector2(x / (3 * a), y / (3 * a))
+}
+
+// Narrowest width of a convex outline: for each edge, how far the farthest
+// vertex sits from it; the smallest of those.
+function outlineWidth(poly: Outline) {
+  let best = Infinity
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i]
+    const q = poly[(i + 1) % poly.length]
+    const len = p.distanceTo(q)
+    if (len < 1e-6) continue
+    let far = 0
+    for (const v of poly) far = Math.max(far, Math.abs((q.x - p.x) * (v.y - p.y) - (q.y - p.y) * (v.x - p.x)) / len)
+    best = Math.min(best, far)
+  }
+  return best
+}
+
+function outlineRadius(poly: Outline, center: THREE.Vector2) {
+  let r = 0
+  for (const p of poly) r = Math.max(r, p.distanceTo(center))
+  return r
+}
+
+function insideConvex(poly: Outline, p: THREE.Vector2) {
+  const sign = Math.sign(outlineArea(poly)) || 1
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i]
+    const b = poly[(i + 1) % poly.length]
+    if (((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) * sign < 0) return false
+  }
+  return true
+}
+
+function segmentsCross(a: THREE.Vector2, b: THREE.Vector2, c: THREE.Vector2, d: THREE.Vector2) {
+  const cross = (o: THREE.Vector2, p: THREE.Vector2, q: THREE.Vector2) => (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x)
+  const d1 = cross(c, d, a)
+  const d2 = cross(c, d, b)
+  const d3 = cross(a, b, c)
+  const d4 = cross(a, b, d)
+  return d1 * d2 < 0 && d3 * d4 < 0
+}
+
+// Whether the knife's path from a to b touches the outline at all.
+function segmentTouches(poly: Outline, a: THREE.Vector2, b: THREE.Vector2) {
+  if (insideConvex(poly, a) || insideConvex(poly, b)) return true
+  for (let i = 0; i < poly.length; i++) {
+    if (segmentsCross(a, b, poly[i], poly[(i + 1) % poly.length])) return true
+  }
+  return false
+}
+
+function dedupe(poly: Outline) {
+  const out: Outline = []
+  for (const p of poly) {
+    if (!out.length || out[out.length - 1].distanceTo(p) > 1e-4) out.push(p)
+  }
+  while (out.length > 1 && out[0].distanceTo(out[out.length - 1]) <= 1e-4) out.pop()
+  return out
+}
+
+// Drops points that sit almost on top of their neighbour (a cut can land a
+// hair away from an arc vertex), which would otherwise make a tiny edge.
+function simplify(poly: Outline) {
+  const out: Outline = []
+  for (const p of poly) {
+    if (!out.length || out[out.length - 1].distanceTo(p) > 0.02) out.push(p)
+  }
+  while (out.length > 3 && out[0].distanceTo(out[out.length - 1]) <= 0.02) out.pop()
+  return out.length >= 3 ? out : poly
+}
+
+// Splits a convex outline along the line through a and b. Both halves of a
+// convex outline are convex, so every piece stays convex however often it
+// is cut.
+function splitConvex(poly: Outline, a: THREE.Vector2, b: THREE.Vector2): [Outline, Outline] | null {
+  const side = (p: THREE.Vector2) => (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+  const eps = 1e-7
+  const left: Outline = []
+  const right: Outline = []
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i]
+    const q = poly[(i + 1) % poly.length]
+    const sp = side(p)
+    const sq = side(q)
+    if (sp >= -eps) left.push(p)
+    if (sp <= eps) right.push(p)
+    if ((sp > eps && sq < -eps) || (sp < -eps && sq > eps)) {
+      const hit = p.clone().lerp(q, sp / (sp - sq))
+      left.push(hit)
+      right.push(hit.clone())
+    }
+  }
+  const l = dedupe(left)
+  const r = dedupe(right)
+  if (l.length < 3 || r.length < 3) return null
+  return [l, r]
 }
 
 // Walks `dist` along the closed polyline from vertex i, forwards (dir 1) or
@@ -70,10 +207,11 @@ function walk(pts: THREE.Vector2[], i: number, dir: 1 | -1, dist: number) {
   return { point: cur.clone(), index: j }
 }
 
-// Rounds every sharp corner of a closed outline, so the slab has soft
-// vertical edges as well as the bevelled top and bottom: a jelly has no
-// sharp corners anywhere. Each corner is replaced by a quadratic curve that
-// starts and ends `radius` along the two edges that meet there.
+// Rounds every sharp corner of a closed outline with a circular fillet, so
+// the slab has soft vertical edges as well as the bevelled top and bottom: a
+// jelly has no sharp corners anywhere. Returns the new outline and the
+// tightest fillet radius used, which the bevel must stay under (an inset
+// bigger than a corner's radius would turn that corner inside out).
 function roundCorners(pts: THREE.Vector2[], radiusAt: (p: THREE.Vector2) => number) {
   const n = pts.length
   const sharp: number[] = []
@@ -85,28 +223,55 @@ function roundCorners(pts: THREE.Vector2[], radiusAt: (p: THREE.Vector2) => numb
     const d2 = c.clone().sub(b).normalize()
     if (d1.dot(d2) < Math.cos(THREE.MathUtils.degToRad(20))) sharp.push(i)
   }
-  if (sharp.length === 0) return pts
+  if (sharp.length === 0) return { outline: pts, minRadius: Infinity }
 
   // Distance along the outline from each vertex to the next one.
   const seg = pts.map((p, i) => p.distanceTo(pts[(i + 1) % n]))
+  const perimeter = seg.reduce((x, y) => x + y, 0)
   const along = (from: number, to: number) => {
+    if (from === to) return perimeter
     let d = 0
     for (let k = from; k !== to; k = (k + 1) % n) d += seg[k]
     return d
   }
 
-  // Each corner's replacement curve, and the vertices it swallows. A corner
-  // may use at most 45% of each edge it sits on, so neighbours never overlap.
+  let minRadius = Infinity
   const replace = new Map<number, THREE.Vector2[]>()
   const skip = new Set<number>()
   sharp.forEach((i, s) => {
     const prev = sharp[(s - 1 + sharp.length) % sharp.length]
     const next = sharp[(s + 1) % sharp.length]
-    const r = Math.min(radiusAt(pts[i]), along(prev, i) * 0.45, along(i, next) * 0.45)
-    const before = walk(pts, i, -1, r)
-    const after = walk(pts, i, 1, r)
-    const curve = new THREE.QuadraticBezierCurve(before.point, pts[i].clone(), after.point)
-    replace.set(i, curve.getPoints(10))
+    const p = pts[i]
+    const toPrev = pts[(i - 1 + n) % n].clone().sub(p).normalize()
+    const toNext = pts[(i + 1) % n].clone().sub(p).normalize()
+    // Interior angle at the corner; a fillet of radius r touches each edge
+    // r / tan(angle / 2) from the corner. Each corner may use at most 45% of
+    // the edges it sits on, so neighbouring fillets never overlap.
+    const angle = Math.acos(THREE.MathUtils.clamp(toPrev.dot(toNext), -1, 1))
+    const tanHalf = Math.tan(angle / 2)
+    if (tanHalf < 1e-3) return
+    const maxReach = Math.min(along(prev, i), along(i, next)) * 0.45
+    const r = Math.min(radiusAt(p), maxReach * tanHalf)
+    if (r < 1e-3) return
+    const reach = r / tanHalf
+    const before = walk(pts, i, -1, reach)
+    const after = walk(pts, i, 1, reach)
+    const bisector = toPrev.clone().add(toNext).normalize()
+    const center = p.clone().addScaledVector(bisector, r / Math.sin(angle / 2))
+    const a0 = Math.atan2(before.point.y - center.y, before.point.x - center.x)
+    let a1 = Math.atan2(after.point.y - center.y, after.point.x - center.x)
+    // Go the short way round.
+    while (a1 - a0 > Math.PI) a1 -= Math.PI * 2
+    while (a1 - a0 < -Math.PI) a1 += Math.PI * 2
+    const steps = Math.max(4, Math.ceil(Math.abs(a1 - a0) / 0.12))
+    const arc: THREE.Vector2[] = []
+    for (let k = 0; k <= steps; k++) {
+      const t = a0 + ((a1 - a0) * k) / steps
+      const rr = THREE.MathUtils.lerp(before.point.distanceTo(center), after.point.distanceTo(center), k / steps)
+      arc.push(new THREE.Vector2(center.x + Math.cos(t) * rr, center.y + Math.sin(t) * rr))
+    }
+    replace.set(i, arc)
+    minRadius = Math.min(minRadius, r)
     for (let k = (before.index + 1) % n; k !== i; k = (k + 1) % n) skip.add(k)
     for (let k = (i + 1) % n; k !== after.index; k = (k + 1) % n) skip.add(k)
   })
@@ -115,42 +280,38 @@ function roundCorners(pts: THREE.Vector2[], radiusAt: (p: THREE.Vector2) => numb
     if (replace.has(i)) out.push(...replace.get(i)!)
     else if (!skip.has(i)) out.push(pts[i])
   }
-  return out
+  return { outline: dedupe(out), minRadius }
 }
 
-const cornerRadius = (p: THREE.Vector2) => (p.length() < 0.05 ? APEX_FILLET : FILLET)
+// ---------------------------------------------------------------------------
+// Geometry
 
-// A full sector (apex at the origin) out to radius `r`.
-function sectorShape(a0: number, a1: number, r: number, segments: number) {
-  const pts = [new THREE.Vector2(0, 0), ...arcPoints(r, a0, a1, segments)]
-  return new THREE.Shape(roundCorners(pts, cornerRadius))
-}
-
-// An annular sector (a rind chunk) between radii r0 and r1.
-function ringSectorShape(a0: number, a1: number, r0: number, r1: number, segments: number) {
-  const pts = [...arcPoints(r1, a0, a1, segments), ...arcPoints(r0, a1, a0, Math.max(4, Math.round(segments / 2)))]
-  return new THREE.Shape(roundCorners(pts, cornerRadius))
-}
-
-// Extrudes a shape into a rounded slab lying flat: the shape's plane becomes
-// XZ (shape y -> scene -z), thickness runs up +Y from y = 0.
-function slab(shape: THREE.Shape) {
+// Extrudes an outline into a rounded slab lying flat: shape space becomes
+// XZ (shape y -> scene -z), thickness runs up +Y from y = 0. Narrow pieces
+// get a smaller bevel and fillet so they never turn inside out.
+function slab(poly: Outline) {
+  const width = outlineWidth(poly)
+  const fillet = (p: THREE.Vector2) => Math.min(p.length() < 0.05 ? APEX_FILLET : FILLET, width * 0.4)
+  const rounded = roundCorners(simplify(poly), fillet)
+  const bevel = THREE.MathUtils.clamp(Math.min(width * 0.3, rounded.minRadius * 0.85), 0.03, MAX_BEVEL)
+  const shape = new THREE.Shape(rounded.outline)
   let geo: THREE.BufferGeometry = new THREE.ExtrudeGeometry(shape, {
-    depth: CORE_DEPTH,
+    depth: HEIGHT - bevel * 2,
     curveSegments: 1,
     steps: 1,
     bevelEnabled: true,
-    bevelThickness: BEVEL,
-    bevelSize: BEVEL,
+    bevelThickness: bevel,
+    bevelSize: bevel,
     // Pull the outline in by the bevel first, so the rounded slab keeps the
-    // shape's exact footprint and neighbouring pieces meet without overlap.
-    bevelOffset: -BEVEL,
+    // outline's exact footprint and neighbouring pieces meet without overlap.
+    bevelOffset: -bevel,
     bevelSegments: 8,
   })
   geo.rotateX(-Math.PI / 2)
-  geo.translate(0, BEVEL, 0)
-  // ExtrudeGeometry is non-indexed, which shades flat. Welding the vertices
-  // (UVs would block it, and the shader doesn't use them) gives smooth jelly.
+  geo.translate(0, bevel, 0)
+  // ExtrudeGeometry is non-indexed with flat normals. Welding the vertices
+  // (UVs and normals would block it; the shader doesn't use UVs) and
+  // recomputing normals gives smooth jelly.
   geo.deleteAttribute('uv')
   geo.deleteAttribute('normal')
   geo = mergeVertices(geo, 1e-4)
@@ -158,34 +319,6 @@ function slab(shape: THREE.Shape) {
   geo.computeBoundingBox()
   geo.computeBoundingSphere()
   return geo
-}
-
-// Area-weighted centre of the slab's footprint (the flat caps dominate; the
-// walls project to almost nothing), used as the pivot for squash and twist.
-function footprintCenter(geo: THREE.BufferGeometry) {
-  const pos = geo.getAttribute('position')
-  const index = geo.getIndex()
-  const count = index ? index.count : pos.count
-  const at = (i: number) => (index ? index.getX(i) : i)
-  let area = 0
-  let x = 0
-  let z = 0
-  for (let i = 0; i < count; i += 3) {
-    const a = at(i)
-    const b = at(i + 1)
-    const c = at(i + 2)
-    const ax = pos.getX(a)
-    const az = pos.getZ(a)
-    const bx = pos.getX(b)
-    const bz = pos.getZ(b)
-    const cx = pos.getX(c)
-    const cz = pos.getZ(c)
-    const w = Math.abs((bx - ax) * (cz - az) - (cx - ax) * (bz - az))
-    area += w
-    x += w * (ax + bx + cx)
-    z += w * (az + bz + cz)
-  }
-  return area > 0 ? new THREE.Vector2(x / (3 * area), z / (3 * area)) : new THREE.Vector2()
 }
 
 // ---------------------------------------------------------------------------
@@ -364,6 +497,7 @@ class Spring {
   }
 }
 
+
 // One jelly body: a mesh plus its wobble springs.
 class JellyBody {
   readonly mesh: THREE.Mesh
@@ -374,23 +508,18 @@ class JellyBody {
   readonly shearZ = new Spring()
   readonly squash = new Spring()
 
-  constructor(geometry: THREE.BufferGeometry, time: THREE.IUniform<number>, idle: THREE.IUniform<number>) {
-    const c = footprintCenter(geometry)
+  constructor(geometry: THREE.BufferGeometry, pivot: THREE.Vector2, time: THREE.IUniform<number>, idle: THREE.IUniform<number>) {
     this.uniforms = {
       uTwist: { value: 0 },
       uShear: { value: new THREE.Vector2() },
       uSquash: { value: 0 },
-      uPivot: { value: c },
+      uPivot: { value: pivot },
       uTime: time,
       uIdle: idle,
     }
     this.material = createJellyMaterial(this.uniforms)
     this.mesh = new THREE.Mesh(geometry, this.material)
     this.mesh.castShadow = true
-  }
-
-  get center() {
-    return this.uniforms.uPivot.value
   }
 
   copyWobbleFrom(other: JellyBody) {
@@ -421,61 +550,74 @@ class JellyBody {
   }
 }
 
-// A piece of the sliced wedge: a body plus springs that move it between its
-// place in the whole slice and its spot in the fanned-out arrangement.
+const UP = new THREE.Vector3(0, 1, 0)
+
+// A piece of jelly: its outline in shape space, a slab built from it, and
+// springs that slide and turn it to where it was pushed.
 class JellyPiece {
+  readonly outline: Outline
+  readonly centroid: THREE.Vector2
+  readonly area: number
+  readonly radius: number
+  readonly group = new THREE.Group()
   readonly body: JellyBody
   readonly px = new Spring()
-  readonly py = new Spring()
   readonly pz = new Spring()
-  readonly fan = new Spring()
-  readonly split: THREE.Vector3
-  readonly splitFan: number
-  readonly delay: number
+  readonly rot = new Spring()
+  tx = 0
+  tz = 0
+  trot = 0
   private prevVel = new THREE.Vector3()
 
-  constructor(body: JellyBody, split: THREE.Vector3, splitFan: number, delay: number) {
-    this.body = body
-    this.split = split
-    this.splitFan = splitFan
-    this.delay = delay
+  constructor(outline: Outline, time: THREE.IUniform<number>, idle: THREE.IUniform<number>) {
+    this.outline = outline
+    this.centroid = outlineCentroid(outline)
+    this.area = Math.abs(outlineArea(outline))
+    this.radius = outlineRadius(outline, this.centroid)
+    // The group sits at the centroid; the mesh is offset so its shape-space
+    // coordinates (which the shader paints from) stay untouched.
+    const local = this.localCentroid
+    this.body = new JellyBody(slab(outline), local, time, idle)
+    this.body.mesh.position.set(-local.x, 0, -local.y)
+    this.group.add(this.body.mesh)
   }
 
-  step(dt: number, sliced: boolean, elapsedSinceToggle: number, twistForce: number) {
-    // Pieces leave one after another; they all head home together.
-    const out = sliced && elapsedSinceToggle >= this.delay
-    const tx = out ? this.split.x : 0
-    const tz = out ? this.split.z : 0
-    const tf = out ? this.splitFan : 0
-    const k = 95
-    const c = 8.5
-    this.px.step(dt, k, c, tx)
-    this.pz.step(dt, k, c, tz)
-    this.py.step(dt, k * 1.6, c)
-    this.fan.step(dt, k, c, tf)
+  /** The centroid in the mesh's own XZ (shape y -> scene -z). */
+  get localCentroid() {
+    return new THREE.Vector2(this.centroid.x, -this.centroid.y)
+  }
+
+  place(x: number, z: number, rot: number) {
+    this.px.x = this.tx = x
+    this.pz.x = this.tz = z
+    this.rot.x = this.trot = rot
+    this.prevVel.set(0, 0, 0)
+    this.sync()
+  }
+
+  step(dt: number, twistForce: number) {
+    const k = 70
+    const c = 9
+    this.px.step(dt, k, c, this.tx)
+    this.pz.step(dt, k, c, this.tz)
+    this.rot.step(dt, k, c, this.trot)
 
     // The jelly's inertia: accelerating the piece drags its top behind it.
     const vel = new THREE.Vector3(this.px.v, 0, this.pz.v)
     const acc = vel.clone().sub(this.prevVel).divideScalar(Math.max(dt, 1e-4))
     this.prevVel.copy(vel)
-    // Into the piece's own frame, which is turned by the fan angle.
-    acc.applyAxisAngle(new THREE.Vector3(0, 1, 0), -this.fan.x)
-    const shearForce = new THREE.Vector2(-acc.x * 0.55, -acc.z * 0.55)
-    this.body.step(dt, twistForce, shearForce)
-
-    const m = this.body.mesh
-    m.position.set(this.px.x, Math.max(0, this.py.x), this.pz.x)
-    m.rotation.y = this.fan.x
+    acc.applyAxisAngle(UP, -this.rot.x)
+    this.body.step(dt, twistForce, new THREE.Vector2(-acc.x * 0.5, -acc.z * 0.5))
+    this.sync()
   }
 
-  get home() {
-    return (
-      Math.abs(this.px.x) < 0.006 &&
-      Math.abs(this.pz.x) < 0.006 &&
-      Math.abs(this.py.x) < 0.006 &&
-      Math.abs(this.fan.x) < 0.003 &&
-      Math.abs(this.px.v) + Math.abs(this.pz.v) + Math.abs(this.fan.v) < 0.08
-    )
+  private sync() {
+    this.group.position.set(this.px.x, 0, this.pz.x)
+    this.group.rotation.y = this.rot.x
+  }
+
+  dispose() {
+    this.body.dispose()
   }
 }
 
@@ -497,10 +639,20 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   canvas.style.width = '100%'
   canvas.style.height = '100%'
   canvas.style.touchAction = 'none'
-  canvas.style.cursor = 'grab'
-  canvas.setAttribute('aria-label', 'Interactive 3D jelly watermelon. Drag to spin, tap to wobble, double tap to slice.')
+  canvas.style.cursor = 'crosshair'
+  canvas.setAttribute('aria-label', 'Interactive 3D jelly watermelon. Swipe across it to cut it, drag it to spin it, tap it to make it wobble.')
   canvas.setAttribute('role', 'img')
   container.appendChild(canvas)
+
+  // The knife's trail is drawn on a 2D canvas over the 3D one.
+  const trail = document.createElement('canvas')
+  trail.style.position = 'absolute'
+  trail.style.inset = '0'
+  trail.style.width = '100%'
+  trail.style.height = '100%'
+  trail.style.pointerEvents = 'none'
+  container.appendChild(trail)
+  const trailCtx = trail.getContext('2d')
 
   const scene = new THREE.Scene()
   scene.background = new THREE.Color(BACKGROUND)
@@ -521,10 +673,10 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   key.position.set(-2.8, 7.5, 3.6)
   key.castShadow = true
   key.shadow.mapSize.set(2048, 2048)
-  key.shadow.camera.left = -4.5
-  key.shadow.camera.right = 4.5
-  key.shadow.camera.top = 4.5
-  key.shadow.camera.bottom = -4.5
+  key.shadow.camera.left = -6
+  key.shadow.camera.right = 6
+  key.shadow.camera.top = 6
+  key.shadow.camera.bottom = -6
   key.shadow.camera.near = 1
   key.shadow.camera.far = 20
   key.shadow.bias = -0.0004
@@ -535,12 +687,12 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   rim.position.set(4, 3, -5)
   scene.add(rim)
 
-  const ground = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.ShadowMaterial({ opacity: 0.14 }))
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), new THREE.ShadowMaterial({ opacity: 0.14 }))
   ground.rotation.x = -Math.PI / 2
   ground.receiveShadow = true
   scene.add(ground)
 
-  // turntable spins about the world Y axis; body centres the wedge on it.
+  // turntable spins about the world Y axis; body recentres the pieces on it.
   const turntable = new THREE.Group()
   scene.add(turntable)
   const body = new THREE.Group()
@@ -549,31 +701,43 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   const time: THREE.IUniform<number> = { value: 0 }
   const idle: THREE.IUniform<number> = { value: reducedMotion ? 0 : 1 }
 
-  const whole = new JellyBody(slab(sectorShape(A0, A1, RADIUS, 96)), time, idle)
-  body.add(whole.mesh)
-  body.position.set(-whole.center.x, 0, -whole.center.y)
+  let pieces: JellyPiece[] = []
 
-  // Pieces: a tip and four rind chunks that fan out around the apex.
-  const pieces: JellyPiece[] = []
-  const tipBody = new JellyBody(slab(sectorShape(A0, A1, TIP_RADIUS, 40)), time, idle)
-  pieces.push(new JellyPiece(tipBody, new THREE.Vector3(-0.55, 0, 0), 0, 0))
-  const step = SPAN / RIND_PIECES
-  for (let i = 0; i < RIND_PIECES; i++) {
-    const a0 = A0 + step * i
-    const a1 = a0 + step
-    const mid = (a0 + a1) / 2
-    const geo = slab(ringSectorShape(a0, a1, TIP_RADIUS, RADIUS, 28))
-    const pieceBody = new JellyBody(geo, time, idle)
-    const offset = 0.42 + Math.abs(i - (RIND_PIECES - 1) / 2) * 0.06
-    // Shape-space direction (cos, sin) maps to scene (x, -z).
-    const dir = new THREE.Vector3(Math.cos(mid), 0, -Math.sin(mid)).multiplyScalar(offset)
-    const fan = (i - (RIND_PIECES - 1) / 2) * 0.2
-    pieces.push(new JellyPiece(pieceBody, dir, fan, 0.05 + i * 0.045))
+  function addPiece(piece: JellyPiece) {
+    pieces.push(piece)
+    body.add(piece.group)
   }
-  for (const piece of pieces) {
-    piece.body.mesh.visible = false
-    body.add(piece.body.mesh)
+
+  function removePiece(piece: JellyPiece) {
+    body.remove(piece.group)
+    piece.dispose()
   }
+
+  function layoutCenter() {
+    let a = 0
+    let x = 0
+    let z = 0
+    for (const p of pieces) {
+      a += p.area
+      x += p.tx * p.area
+      z += p.tz * p.area
+    }
+    return a > 0 ? new THREE.Vector2(x / a, z / a) : new THREE.Vector2()
+  }
+
+  function buildWhole() {
+    for (const p of pieces) removePiece(p)
+    pieces = []
+    const whole = new JellyPiece(wedgeOutline(), time, idle)
+    const c = whole.localCentroid
+    whole.place(c.x, c.y, 0)
+    addPiece(whole)
+    const center = layoutCenter()
+    body.position.set(-center.x, 0, -center.y)
+    options.onPiecesChange?.(pieces.length)
+    return whole
+  }
+  buildWhole()
 
   // Start with the rind towards the viewer's lower left, like a slice set
   // down on a table.
@@ -583,45 +747,10 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   let omega = 0
   let prevOmega = 0
   let elevation = 0.62
-  let camDist = 0
   let targetElevation = elevation
-
-  let sliced = false
-  let piecesShown = false
-  let toggleTime = 0
+  let camDist = 0
   let now = 0
   let lastInteraction = -10
-
-  function showPieces() {
-    if (piecesShown) return
-    piecesShown = true
-    whole.mesh.visible = false
-    for (const piece of pieces) {
-      piece.body.mesh.visible = true
-      piece.body.copyWobbleFrom(whole)
-    }
-  }
-
-  function showWhole() {
-    if (!piecesShown) return
-    piecesShown = false
-    whole.mesh.visible = true
-    for (const piece of pieces) piece.body.mesh.visible = false
-    whole.squash.v += 1.4
-  }
-
-  function setSliced(next: boolean) {
-    if (next === sliced) return
-    sliced = next
-    toggleTime = now
-    if (sliced) {
-      showPieces()
-      for (const piece of pieces) {
-        piece.py.v = 2.4 + Math.random() * 0.8
-        piece.body.squash.v -= 1.2
-      }
-    }
-  }
 
   // ---- sizing
   function resize() {
@@ -630,17 +759,23 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     renderer.setSize(w, h, false)
     camera.aspect = w / h
     camera.updateProjectionMatrix()
+    const dpr = Math.min(window.devicePixelRatio, 2)
+    trail.width = Math.round(w * dpr)
+    trail.height = Math.round(h * dpr)
+    trailCtx?.setTransform(dpr, 0, 0, dpr, 0, 0)
   }
   const resizeObserver = new ResizeObserver(resize)
   resizeObserver.observe(container)
   resize()
 
   function placeCamera(frameDt: number) {
-    // Distance that fits the (possibly sliced) wedge both ways, eased so the
-    // camera glides back when it slices instead of jumping.
-    const halfW = sliced ? 2.5 : 2.0
+    // Fit every piece both ways, easing out as cuts spread them apart.
+    const center = layoutCenter()
+    let extent = 0
+    for (const p of pieces) extent = Math.max(extent, Math.hypot(p.tx - center.x, p.tz - center.y) + p.radius)
+    const halfW = Math.max(1.9, extent + 0.35)
     const vHalf = THREE.MathUtils.degToRad(camera.fov / 2)
-    const byHeight = sliced ? 7.0 : 6.2
+    const byHeight = 6.2 * (halfW / 2)
     const byWidth = halfW / (Math.tan(vHalf) * camera.aspect) + 1.2
     const target = Math.max(byHeight, byWidth)
     camDist = camDist === 0 ? target : camDist + (target - camDist) * Math.min(1, frameDt * 3)
@@ -648,10 +783,142 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     camera.lookAt(cameraTarget)
   }
 
-  // ---- pointer input
+  // ---- picking
   const raycaster = new THREE.Raycaster()
   const ndc = new THREE.Vector2()
-  let dragging = false
+  const knifePlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -HEIGHT / 2)
+
+  function setRay(clientX: number, clientY: number) {
+    const rect = canvas.getBoundingClientRect()
+    ndc.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1)
+    raycaster.setFromCamera(ndc, camera)
+  }
+
+  /** The piece under the pointer and the exact point hit, if any. */
+  function pick(clientX: number, clientY: number) {
+    setRay(clientX, clientY)
+    const hit = raycaster.intersectObjects(
+      pieces.map((p) => p.body.mesh),
+      false,
+    )[0]
+    if (!hit) return null
+    const piece = pieces.find((p) => p.body.mesh === hit.object)
+    return piece ? { piece, point: hit.point } : null
+  }
+
+  /** Where the pointer meets the knife's plane, halfway up the jelly. */
+  function knifePoint(clientX: number, clientY: number) {
+    setRay(clientX, clientY)
+    return raycaster.ray.intersectPlane(knifePlane, new THREE.Vector3())
+  }
+
+  function toShape(piece: JellyPiece, world: THREE.Vector3) {
+    const local = piece.body.mesh.worldToLocal(world.clone())
+    return new THREE.Vector2(local.x, -local.z)
+  }
+
+  function overJelly(world: THREE.Vector3) {
+    return pieces.some((p) => insideConvex(p.outline, toShape(p, world)))
+  }
+
+  // ---- the knife
+  function cut(from: THREE.Vector3, to: THREE.Vector3) {
+    scene.updateMatrixWorld()
+    // Lengthen the stroke a little at both ends so a swipe that stops just
+    // short of an edge still goes through.
+    const dir = to.clone().sub(from).setY(0)
+    if (dir.lengthSq() < 1e-4) return
+    dir.normalize()
+    const a = from.clone().addScaledVector(dir, -0.35)
+    const b = to.clone().addScaledVector(dir, 0.35)
+
+    const next: JellyPiece[] = []
+    const fresh = new Set<JellyPiece>()
+    let changed = false
+    pieces.forEach((piece, index) => {
+      // Pieces so far, counting this one and the ones still to come.
+      const total = next.length + (pieces.length - index)
+      const sa = toShape(piece, a)
+      const sb = toShape(piece, b)
+      const halves = total < MAX_PIECES && segmentTouches(piece.outline, sa, sb) ? splitConvex(piece.outline, sa, sb) : null
+      const ok = halves?.every((h) => Math.abs(outlineArea(h)) > MIN_PIECE_AREA && outlineWidth(h) > MIN_PIECE_WIDTH)
+      if (!halves || !ok) {
+        next.push(piece)
+        return
+      }
+      changed = true
+      const parentLocal = piece.localCentroid
+      for (const half of halves) {
+        const child = new JellyPiece(half, time, idle)
+        // Keep the child exactly where that part of the parent was.
+        const offset = new THREE.Vector3(child.localCentroid.x - parentLocal.x, 0, child.localCentroid.y - parentLocal.y)
+        offset.applyAxisAngle(UP, piece.rot.x)
+        child.place(piece.px.x + offset.x, piece.pz.x + offset.z, piece.rot.x)
+        child.tx = piece.tx + offset.x
+        child.tz = piece.tz + offset.z
+        child.trot = piece.trot
+        child.px.v = piece.px.v
+        child.pz.v = piece.pz.v
+        child.body.copyWobbleFrom(piece.body)
+        child.body.squash.v += 1.8
+        next.push(child)
+        fresh.add(child)
+        body.add(child.group)
+      }
+      body.remove(piece.group)
+      piece.dispose()
+    })
+    if (!changed) return
+    pieces = next
+
+    // Slide everything on each side of the cut away from the knife's line,
+    // in the body's frame.
+    const inv = body.matrixWorld.clone().invert()
+    const A = a.clone().applyMatrix4(inv)
+    const B = b.clone().applyMatrix4(inv)
+    const d = new THREE.Vector2(B.x - A.x, B.z - A.z).normalize()
+    const n = new THREE.Vector2(-d.y, d.x)
+    for (const p of pieces) {
+      const side = Math.sign(d.x * (p.tz - A.z) - d.y * (p.tx - A.x)) || 1
+      p.tx += n.x * side * (CUT_GAP / 2)
+      p.tz += n.y * side * (CUT_GAP / 2)
+      p.px.v += n.x * side * 1.4
+      p.pz.v += n.y * side * 1.4
+      if (fresh.has(p)) p.trot += side * 0.05
+    }
+    options.onPiecesChange?.(pieces.length)
+  }
+
+  // Knife trail points, in CSS pixels, with the time they were added.
+  const trailPoints: { x: number; y: number; t: number }[] = []
+
+  function drawTrail() {
+    if (!trailCtx) return
+    const w = container.clientWidth
+    const h = container.clientHeight
+    trailCtx.clearRect(0, 0, w, h)
+    const life = 0.22
+    while (trailPoints.length && now - trailPoints[0].t > life) trailPoints.shift()
+    if (trailPoints.length < 2) return
+    trailCtx.lineCap = 'round'
+    trailCtx.shadowColor = 'rgba(40, 30, 20, 0.18)'
+    trailCtx.shadowBlur = 6
+    for (let i = 1; i < trailPoints.length; i++) {
+      const p = trailPoints[i - 1]
+      const q = trailPoints[i]
+      const k = 1 - (now - q.t) / life
+      trailCtx.strokeStyle = `rgba(255, 255, 255, ${0.95 * k})`
+      trailCtx.lineWidth = 1 + 5 * k
+      trailCtx.beginPath()
+      trailCtx.moveTo(p.x, p.y)
+      trailCtx.lineTo(q.x, q.y)
+      trailCtx.stroke()
+    }
+  }
+
+  // ---- pointer input
+  type Mode = 'none' | 'spin' | 'knife'
+  let mode: Mode = 'none'
   let pointerId = -1
   let downX = 0
   let downY = 0
@@ -659,7 +926,8 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   let lastX = 0
   let lastY = 0
   let lastMoveTime = 0
-  let lastTapTime = -1
+  let knifeFrom: THREE.Vector3 | null = null
+  let knifeLast: THREE.Vector3 | null = null
   let interacted = false
 
   function noteInteraction() {
@@ -670,20 +938,11 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     }
   }
 
-  function pick(clientX: number, clientY: number) {
-    const rect = canvas.getBoundingClientRect()
-    ndc.set(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1)
-    raycaster.setFromCamera(ndc, camera)
-    const targets = piecesShown ? pieces.map((p) => p.body.mesh) : [whole.mesh]
-    const hit = raycaster.intersectObjects(targets, false)[0]
-    if (!hit) return null
-    const bodyHit = piecesShown ? pieces.find((p) => p.body.mesh === hit.object)?.body : whole
-    return bodyHit ? { body: bodyHit, point: hit.point } : null
-  }
-
-  function poke(target: JellyBody, worldPoint: THREE.Vector3) {
+  function poke(piece: JellyPiece, worldPoint: THREE.Vector3) {
+    const target = piece.body
     const local = target.mesh.worldToLocal(worldPoint.clone())
-    const away = new THREE.Vector2(target.center.x - local.x, target.center.y - local.z)
+    const c = target.uniforms.uPivot.value
+    const away = new THREE.Vector2(c.x - local.x, c.y - local.z)
     if (away.lengthSq() > 1e-6) away.normalize()
     target.squash.v += 2.6
     target.shearX.v += away.x * 1.6
@@ -691,21 +950,60 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     target.twist.v += (Math.random() - 0.5) * 1.2
   }
 
+  function trailPoint(e: PointerEvent) {
+    const rect = canvas.getBoundingClientRect()
+    trailPoints.push({ x: e.clientX - rect.left, y: e.clientY - rect.top, t: now })
+  }
+
   function onPointerDown(e: PointerEvent) {
     if (pointerId !== -1) return
     pointerId = e.pointerId
-    dragging = true
     downX = lastX = e.clientX
     downY = lastY = e.clientY
     downTime = lastMoveTime = performance.now()
     canvas.setPointerCapture(e.pointerId)
-    canvas.style.cursor = 'grabbing'
-    velY = 0
     noteInteraction()
+    // Grabbing the jelly spins it; starting anywhere else draws the knife.
+    if (pick(e.clientX, e.clientY)) {
+      mode = 'spin'
+      velY = 0
+      canvas.style.cursor = 'grabbing'
+    } else {
+      mode = 'knife'
+      knifeLast = knifePoint(e.clientX, e.clientY)
+      knifeFrom = null
+      trailPoint(e)
+    }
+  }
+
+  function knifeMove(e: PointerEvent) {
+    trailPoint(e)
+    const p = knifePoint(e.clientX, e.clientY)
+    if (!p) return
+    const prev = knifeLast ?? p
+    if (overJelly(p)) {
+      // Entered (or still inside): remember where the blade came in.
+      if (!knifeFrom) knifeFrom = prev.clone()
+    } else {
+      // Out the other side, or flicked clean across between two events.
+      cut(knifeFrom ?? prev, p)
+      knifeFrom = null
+    }
+    knifeLast = p
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (!dragging || e.pointerId !== pointerId) return
+    if (e.pointerId !== pointerId) {
+      // Hovering: show a hand over the jelly and the knife elsewhere.
+      if (pointerId === -1 && e.pointerType === 'mouse') canvas.style.cursor = pick(e.clientX, e.clientY) ? 'grab' : 'crosshair'
+      return
+    }
+    lastInteraction = now
+    if (mode === 'knife') {
+      knifeMove(e)
+      return
+    }
+    if (mode !== 'spin') return
     const dx = e.clientX - lastX
     const dy = e.clientY - lastY
     const t = performance.now()
@@ -717,33 +1015,32 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     rotY += turn
     velY = THREE.MathUtils.lerp(velY, turn / dt, 0.5)
     targetElevation = THREE.MathUtils.clamp(targetElevation + dy * 0.004, 0.12, 1.1)
-    lastInteraction = now
   }
 
   function onPointerUp(e: PointerEvent) {
     if (e.pointerId !== pointerId) return
     pointerId = -1
-    dragging = false
-    canvas.style.cursor = 'grab'
     if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId)
-    // A drag that stopped before release shouldn't keep spinning.
-    if (performance.now() - lastMoveTime > 90) velY = 0
-
     const moved = Math.hypot(e.clientX - downX, e.clientY - downY)
     const quick = performance.now() - downTime < 350
-    if (moved < 8 && quick) {
-      const hit = pick(e.clientX, e.clientY)
-      if (hit) {
-        poke(hit.body, hit.point)
-        const t = performance.now()
-        if (lastTapTime > 0 && t - lastTapTime < 320) {
-          lastTapTime = -1
-          options.onToggleRequest?.()
-        } else {
-          lastTapTime = t
-        }
+
+    if (mode === 'knife') {
+      // A stroke that ends inside the jelly still cuts along its line.
+      const p = knifePoint(e.clientX, e.clientY)
+      if (knifeFrom && p && moved > 20) cut(knifeFrom, p)
+      knifeFrom = null
+      knifeLast = null
+    } else if (mode === 'spin') {
+      // A drag that stopped before release shouldn't keep spinning.
+      if (performance.now() - lastMoveTime > 90) velY = 0
+      if (moved < 8 && quick) {
+        velY = 0
+        const hit = pick(e.clientX, e.clientY)
+        if (hit) poke(hit.piece, hit.point)
       }
     }
+    mode = 'none'
+    canvas.style.cursor = e.pointerType === 'mouse' && pick(e.clientX, e.clientY) ? 'grab' : 'crosshair'
   }
 
   canvas.addEventListener('pointerdown', onPointerDown)
@@ -768,26 +1065,30 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     for (let i = 0; i < sub; i++) update(dt)
     placeCamera(frameDt)
     renderer.render(scene, camera)
+    drawTrail()
   }
-
-  const zero = new THREE.Vector2()
 
   function update(dt: number) {
     now += dt
     time.value = now
 
     // Spin: inertia after a flick, and a slow idle turn when left alone.
-    if (!dragging) {
+    if (mode !== 'spin') {
       rotY += velY * dt
       velY *= Math.exp(-dt * 2.2)
       const idleFor = now - lastInteraction
-      if (!reducedMotion && idleFor > 3) {
-        const idleSpeed = 0.18 * Math.min(1, (idleFor - 3) / 2)
-        rotY += idleSpeed * dt
+      if (!reducedMotion && idleFor > 4) {
+        rotY += 0.16 * Math.min(1, (idleFor - 4) / 2) * dt
       }
     }
     turntable.rotation.y = rotY
     elevation += (targetElevation - elevation) * Math.min(1, dt * 8)
+
+    // Keep the pieces, however spread out, centred on the turntable.
+    const center = layoutCenter()
+    const ease = Math.min(1, dt * 4)
+    body.position.x += (-center.x - body.position.x) * ease
+    body.position.z += (-center.y - body.position.z) * ease
 
     // Angular acceleration of the turntable drives the twist: the jelly's
     // top lags behind when it speeds up and runs on when it stops.
@@ -798,12 +1099,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     prevOmega = omega
     const twistForce = THREE.MathUtils.clamp(-alpha * 0.32, -60, 60)
 
-    whole.step(dt, twistForce, zero)
-
-    const since = now - toggleTime
-    for (const piece of pieces) piece.step(dt, sliced, since, twistForce * 0.8)
-
-    if (!sliced && piecesShown && pieces.every((p) => p.home)) showWhole()
+    for (const piece of pieces) piece.step(dt, twistForce)
   }
 
   function onVisibility() {
@@ -822,7 +1118,10 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   frame = requestAnimationFrame(tick)
 
   return {
-    setSliced,
+    reset() {
+      const whole = buildWhole()
+      whole.body.squash.v += 2.2
+    },
     dispose() {
       running = false
       cancelAnimationFrame(frame)
@@ -832,8 +1131,8 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       canvas.removeEventListener('pointerup', onPointerUp)
       canvas.removeEventListener('pointercancel', onPointerUp)
       resizeObserver.disconnect()
-      whole.dispose()
-      for (const piece of pieces) piece.body.dispose()
+      for (const piece of pieces) piece.dispose()
+      pieces = []
       ground.geometry.dispose()
       ;(ground.material as THREE.Material).dispose()
       envMap.dispose()
@@ -842,6 +1141,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       renderer.dispose()
       renderer.forceContextLoss()
       canvas.remove()
+      trail.remove()
     },
   }
 }
