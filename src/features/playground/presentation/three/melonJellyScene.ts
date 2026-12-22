@@ -29,63 +29,115 @@ const RADIUS = 2.15
 const SPAN = THREE.MathUtils.degToRad(74)
 const A0 = -SPAN / 2
 const A1 = SPAN / 2
-const BEVEL = 0.2
-const CORE_DEPTH = 0.52
+const BEVEL = 0.18
+const CORE_DEPTH = 0.56
 const HEIGHT = CORE_DEPTH + BEVEL * 2
-const APEX_ROUND = 0.3
-const TIP_RADIUS = 1.0
-const RIND_PIECES = 4
+const TIP_RADIUS = 1.15
+const RIND_PIECES = 3
 
 const BACKGROUND = '#f1f0ec'
 
 // ---------------------------------------------------------------------------
 // Geometry
 
-// Moves `shape`'s pen along a rounded apex at the origin, from the line at
-// angle a1 to the line at angle a0 (both through the origin).
-function addRoundedApex(shape: THREE.Shape, a0: number, a1: number) {
-  const half = (a1 - a0) / 2
-  const mid = (a0 + a1) / 2
-  const d = APEX_ROUND / Math.sin(half)
-  shape.absarc(Math.cos(mid) * d, Math.sin(mid) * d, APEX_ROUND, a1 + Math.PI / 2, a0 + Math.PI * 1.5, false)
+const FILLET = 0.2
+const APEX_FILLET = 0.34
+
+function arcPoints(r: number, from: number, to: number, segments: number) {
+  const pts: THREE.Vector2[] = []
+  for (let i = 0; i <= segments; i++) {
+    const a = from + ((to - from) * i) / segments
+    pts.push(new THREE.Vector2(Math.cos(a) * r, Math.sin(a) * r))
+  }
+  return pts
 }
 
-function apexTangent(a: number, a0: number, a1: number) {
-  const half = (a1 - a0) / 2
-  const t = (APEX_ROUND / Math.sin(half)) * Math.cos(half)
-  return new THREE.Vector2(Math.cos(a) * t, Math.sin(a) * t)
+// Walks `dist` along the closed polyline from vertex i, forwards (dir 1) or
+// backwards (dir -1), and returns the point reached.
+function walk(pts: THREE.Vector2[], i: number, dir: 1 | -1, dist: number) {
+  const n = pts.length
+  let left = dist
+  let cur = pts[i]
+  let j = i
+  for (let guard = 0; guard < n; guard++) {
+    const next = pts[(j + dir + n) % n]
+    const seg = cur.distanceTo(next)
+    if (seg >= left) return { point: cur.clone().lerp(next, left / seg), index: (j + dir + n) % n }
+    left -= seg
+    cur = next
+    j = (j + dir + n) % n
+  }
+  return { point: cur.clone(), index: j }
 }
 
-// A full sector with a rounded apex, out to radius `r`.
-function sectorShape(a0: number, a1: number, r: number) {
-  const s = new THREE.Shape()
-  const start = apexTangent(a0, a0, a1)
-  const end = apexTangent(a1, a0, a1)
-  s.moveTo(start.x, start.y)
-  s.lineTo(Math.cos(a0) * r, Math.sin(a0) * r)
-  s.absarc(0, 0, r, a0, a1, false)
-  s.lineTo(end.x, end.y)
-  addRoundedApex(s, a0, a1)
-  return s
+// Rounds every sharp corner of a closed outline, so the slab has soft
+// vertical edges as well as the bevelled top and bottom: a jelly has no
+// sharp corners anywhere. Each corner is replaced by a quadratic curve that
+// starts and ends `radius` along the two edges that meet there.
+function roundCorners(pts: THREE.Vector2[], radiusAt: (p: THREE.Vector2) => number) {
+  const n = pts.length
+  const sharp: number[] = []
+  for (let i = 0; i < n; i++) {
+    const a = pts[(i - 1 + n) % n]
+    const b = pts[i]
+    const c = pts[(i + 1) % n]
+    const d1 = b.clone().sub(a).normalize()
+    const d2 = c.clone().sub(b).normalize()
+    if (d1.dot(d2) < Math.cos(THREE.MathUtils.degToRad(20))) sharp.push(i)
+  }
+  if (sharp.length === 0) return pts
+
+  // Distance along the outline from each vertex to the next one.
+  const seg = pts.map((p, i) => p.distanceTo(pts[(i + 1) % n]))
+  const along = (from: number, to: number) => {
+    let d = 0
+    for (let k = from; k !== to; k = (k + 1) % n) d += seg[k]
+    return d
+  }
+
+  // Each corner's replacement curve, and the vertices it swallows. A corner
+  // may use at most 45% of each edge it sits on, so neighbours never overlap.
+  const replace = new Map<number, THREE.Vector2[]>()
+  const skip = new Set<number>()
+  sharp.forEach((i, s) => {
+    const prev = sharp[(s - 1 + sharp.length) % sharp.length]
+    const next = sharp[(s + 1) % sharp.length]
+    const r = Math.min(radiusAt(pts[i]), along(prev, i) * 0.45, along(i, next) * 0.45)
+    const before = walk(pts, i, -1, r)
+    const after = walk(pts, i, 1, r)
+    const curve = new THREE.QuadraticBezierCurve(before.point, pts[i].clone(), after.point)
+    replace.set(i, curve.getPoints(10))
+    for (let k = (before.index + 1) % n; k !== i; k = (k + 1) % n) skip.add(k)
+    for (let k = (i + 1) % n; k !== after.index; k = (k + 1) % n) skip.add(k)
+  })
+  const out: THREE.Vector2[] = []
+  for (let i = 0; i < n; i++) {
+    if (replace.has(i)) out.push(...replace.get(i)!)
+    else if (!skip.has(i)) out.push(pts[i])
+  }
+  return out
+}
+
+const cornerRadius = (p: THREE.Vector2) => (p.length() < 0.05 ? APEX_FILLET : FILLET)
+
+// A full sector (apex at the origin) out to radius `r`.
+function sectorShape(a0: number, a1: number, r: number, segments: number) {
+  const pts = [new THREE.Vector2(0, 0), ...arcPoints(r, a0, a1, segments)]
+  return new THREE.Shape(roundCorners(pts, cornerRadius))
 }
 
 // An annular sector (a rind chunk) between radii r0 and r1.
-function ringSectorShape(a0: number, a1: number, r0: number, r1: number) {
-  const s = new THREE.Shape()
-  s.moveTo(Math.cos(a0) * r0, Math.sin(a0) * r0)
-  s.lineTo(Math.cos(a0) * r1, Math.sin(a0) * r1)
-  s.absarc(0, 0, r1, a0, a1, false)
-  s.lineTo(Math.cos(a1) * r0, Math.sin(a1) * r0)
-  s.absarc(0, 0, r0, a1, a0, true)
-  return s
+function ringSectorShape(a0: number, a1: number, r0: number, r1: number, segments: number) {
+  const pts = [...arcPoints(r1, a0, a1, segments), ...arcPoints(r0, a1, a0, Math.max(4, Math.round(segments / 2)))]
+  return new THREE.Shape(roundCorners(pts, cornerRadius))
 }
 
 // Extrudes a shape into a rounded slab lying flat: the shape's plane becomes
 // XZ (shape y -> scene -z), thickness runs up +Y from y = 0.
-function slab(shape: THREE.Shape, curveSegments: number) {
+function slab(shape: THREE.Shape) {
   let geo: THREE.BufferGeometry = new THREE.ExtrudeGeometry(shape, {
     depth: CORE_DEPTH,
-    curveSegments,
+    curveSegments: 1,
     steps: 1,
     bevelEnabled: true,
     bevelThickness: BEVEL,
@@ -140,8 +192,8 @@ function footprintCenter(geo: THREE.BufferGeometry) {
 // Material
 
 const palette = {
-  uRedDeep: { value: new THREE.Color('#dc2c48') },
-  uRedLight: { value: new THREE.Color('#f36b7d') },
+  uRedDeep: { value: new THREE.Color('#d8203f') },
+  uRedLight: { value: new THREE.Color('#ef5a70') },
   uCream: { value: new THREE.Color('#f6efd2') },
   uLime: { value: new THREE.Color('#b9d47c') },
   uRind: { value: new THREE.Color('#3d7a30') },
@@ -222,8 +274,8 @@ vec3 jellyColor(vec3 p) {
   float ang = atan(sp.y, sp.x);
   float h = clamp(p.y / ${HEIGHT.toFixed(4)}, 0.0, 1.0);
 
-  float tCream = smoothstep(0.775, 0.80, r);
-  float tLime = smoothstep(0.875, 0.895, r);
+  float tCream = smoothstep(0.80, 0.82, r);
+  float tLime = smoothstep(0.88, 0.895, r);
   float tRind = smoothstep(0.925, 0.945, r);
   float tSkin = smoothstep(0.972, 0.995, r);
 
@@ -232,8 +284,8 @@ vec3 jellyColor(vec3 p) {
   c = mix(c, uLime, tLime);
 
   // Dark stripes with ragged edges, running across the rind's thickness.
-  float wav = sin(h * 5.0 + ang * 9.0) * 0.035 + (jNoise(vec2(ang * 40.0, h * 3.0)) - 0.5) * 0.06;
-  float st = sin((ang + wav) * 46.0) + (jNoise(vec2(ang * 90.0, h * 6.0)) - 0.5) * 0.9;
+  float wav = sin(h * 4.0 + ang * 9.0) * 0.03 + (jNoise(vec2(ang * 30.0, h * 2.5)) - 0.5) * 0.035;
+  float st = sin((ang + wav) * 46.0) + (jNoise(vec2(ang * 70.0, h * 5.0)) - 0.5) * 0.45;
   float stripe = smoothstep(-0.25, 0.25, st);
   vec3 skin = mix(uRind, uStripe, stripe);
   vec3 rind = mix(uRind * 0.85, skin, tSkin);
@@ -497,25 +549,25 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   const time: THREE.IUniform<number> = { value: 0 }
   const idle: THREE.IUniform<number> = { value: reducedMotion ? 0 : 1 }
 
-  const whole = new JellyBody(slab(sectorShape(A0, A1, RADIUS), 72), time, idle)
+  const whole = new JellyBody(slab(sectorShape(A0, A1, RADIUS, 96)), time, idle)
   body.add(whole.mesh)
   body.position.set(-whole.center.x, 0, -whole.center.y)
 
   // Pieces: a tip and four rind chunks that fan out around the apex.
   const pieces: JellyPiece[] = []
-  const tipBody = new JellyBody(slab(sectorShape(A0, A1, TIP_RADIUS), 24), time, idle)
+  const tipBody = new JellyBody(slab(sectorShape(A0, A1, TIP_RADIUS, 40)), time, idle)
   pieces.push(new JellyPiece(tipBody, new THREE.Vector3(-0.55, 0, 0), 0, 0))
   const step = SPAN / RIND_PIECES
   for (let i = 0; i < RIND_PIECES; i++) {
     const a0 = A0 + step * i
     const a1 = a0 + step
     const mid = (a0 + a1) / 2
-    const geo = slab(ringSectorShape(a0, a1, TIP_RADIUS, RADIUS), 18)
+    const geo = slab(ringSectorShape(a0, a1, TIP_RADIUS, RADIUS, 28))
     const pieceBody = new JellyBody(geo, time, idle)
-    const offset = 0.38 + Math.abs(i - (RIND_PIECES - 1) / 2) * 0.06
+    const offset = 0.42 + Math.abs(i - (RIND_PIECES - 1) / 2) * 0.06
     // Shape-space direction (cos, sin) maps to scene (x, -z).
     const dir = new THREE.Vector3(Math.cos(mid), 0, -Math.sin(mid)).multiplyScalar(offset)
-    const fan = (i - (RIND_PIECES - 1) / 2) * 0.16
+    const fan = (i - (RIND_PIECES - 1) / 2) * 0.2
     pieces.push(new JellyPiece(pieceBody, dir, fan, 0.05 + i * 0.045))
   }
   for (const piece of pieces) {
@@ -525,12 +577,13 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
 
   // Start with the rind towards the viewer's lower left, like a slice set
   // down on a table.
-  let rotY = -Math.PI * 0.72
+  let rotY = -2.6
   let velY = 0
   let prevRotY = rotY
   let omega = 0
   let prevOmega = 0
-  let elevation = 0.42
+  let elevation = 0.62
+  let camDist = 0
   let targetElevation = elevation
 
   let sliced = false
@@ -582,14 +635,16 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   resizeObserver.observe(container)
   resize()
 
-  function placeCamera() {
-    // Distance that fits the (possibly sliced) wedge both ways.
-    const halfW = sliced ? 2.9 : 2.4
+  function placeCamera(frameDt: number) {
+    // Distance that fits the (possibly sliced) wedge both ways, eased so the
+    // camera glides back when it slices instead of jumping.
+    const halfW = sliced ? 2.5 : 2.0
     const vHalf = THREE.MathUtils.degToRad(camera.fov / 2)
-    const byHeight = 7.2
+    const byHeight = sliced ? 7.0 : 6.2
     const byWidth = halfW / (Math.tan(vHalf) * camera.aspect) + 1.2
-    const dist = Math.max(byHeight, byWidth)
-    camera.position.set(0, Math.sin(elevation) * dist + cameraTarget.y, Math.cos(elevation) * dist)
+    const target = Math.max(byHeight, byWidth)
+    camDist = camDist === 0 ? target : camDist + (target - camDist) * Math.min(1, frameDt * 3)
+    camera.position.set(0, Math.sin(elevation) * camDist + cameraTarget.y, Math.cos(elevation) * camDist)
     camera.lookAt(cameraTarget)
   }
 
@@ -711,7 +766,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     const sub = Math.max(1, Math.ceil(frameDt / (1 / 120)))
     const dt = frameDt / sub
     for (let i = 0; i < sub; i++) update(dt)
-    placeCamera()
+    placeCamera(frameDt)
     renderer.render(scene, camera)
   }
 
@@ -763,7 +818,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   }
   document.addEventListener('visibilitychange', onVisibility)
 
-  placeCamera()
+  placeCamera(0)
   frame = requestAnimationFrame(tick)
 
   return {
