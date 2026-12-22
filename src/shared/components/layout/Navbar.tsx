@@ -15,6 +15,7 @@ export const Navbar: React.FC = () => {
     { label: 'Engineering', href: '#engineering', id: 'engineering' },
     { label: 'Experience', href: '#experience', id: 'experience' },
     { label: 'Writing', href: '#writing', id: 'writing' },
+    { label: 'Playground', href: '#playground', id: 'playground' },
     { label: 'Community', href: '#community', id: 'community' },
   ]
 
