@@ -550,8 +550,9 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     holdHeight = pending.point.y
     holdLift = 0
     holdBase = piece.lattice.bottom
+    holdClear = 0
     holdSpeed = 0
-    holdWas.copy(piece.lattice.grabTarget)
+    holdWas.copy(pending.point)
     holdAt.x = x
     holdAt.y = y
     canvas.style.cursor = 'grabbing'
@@ -559,8 +560,18 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   }
 
   // Where the held spot should be: under the pointer, at the lifted height.
-  function followPointer() {
+  function followPointer(frameDt: number) {
     if (!heldPiece) return
+    // How fast the pointer itself moves, at a fixed height: rising over a
+    // piece also carries the target across the table and mustn't count.
+    holdPlane.constant = -holdHeight
+    setRay(holdAt.x, holdAt.y)
+    const level = raycaster.ray.intersectPlane(holdPlane, new THREE.Vector3())
+    if (level && frameDt > 0) {
+      const speed = level.distanceTo(holdWas) / frameDt
+      holdSpeed += (speed - holdSpeed) * Math.min(1, frameDt * 10)
+      holdWas.copy(level)
+    }
     holdPlane.constant = -(holdHeight + holdLift)
     setRay(holdAt.x, holdAt.y)
     const w = raycaster.ray.intersectPlane(holdPlane, new THREE.Vector3())
@@ -579,8 +590,9 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
 
   // A held piece moved gently rises over the pieces it passes, so it can be
   // set down on top of them.
-  function clearBelow() {
-    holdClear = 0
+  function clearBelow(frameDt: number) {
+    // Comes back down gently, so it doesn't bob at a piece's edge.
+    holdClear = Math.max(0, holdClear - frameDt * 1.2)
     if (!heldPiece || heldPiece.lattice.isStuck || holdSpeed >= CLIMB_SPEED) return
     const mine = heldPiece.footprint()
     for (const other of pieces) {
@@ -901,8 +913,8 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     // Fixed small substeps keep the simulation stable at any frame rate.
     const sub = Math.max(1, Math.ceil(frameDt / (1 / 240)))
     const dt = frameDt / sub
-    followPointer()
-    clearBelow()
+    followPointer(frameDt)
+    clearBelow(frameDt)
     for (let i = 0; i < sub; i++) update(dt)
     separate()
     for (const p of pieces) p.refresh()
@@ -941,10 +953,6 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       const stuck = heldPiece.lattice.isStuck
       if (wasStuck && !stuck) audio.pop()
       wasStuck = stuck
-      const at = heldPiece.lattice.grabTarget
-      const speed = Math.hypot(at.x - holdWas.x, at.z - holdWas.z) / dt
-      holdWas.copy(at)
-      holdSpeed += (speed - holdSpeed) * Math.min(1, dt * 8)
       holdLift += (Math.max(GRAB_LIFT * (stuck ? 0.5 : 1), holdClear) - holdLift) * Math.min(1, dt * 12)
     }
 
