@@ -1,10 +1,15 @@
 import * as THREE from 'three'
+import { TessellateModifier } from 'three/addons/modifiers/TessellateModifier.js'
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js'
 import { APEX_FILLET, FILLET, HEIGHT, MAX_BEVEL } from './dimensions'
 import { outlineWidth, roundCorners, simplify, type Outline } from './outline'
 
 // ---------------------------------------------------------------------------
 // Geometry
+
+// Longest triangle edge in a piece's mesh: under the soft body's cell size,
+// so every cell inside a piece is covered.
+const MAX_EDGE = 0.22
 
 // Extrudes an outline into a rounded slab lying flat: shape space becomes
 // XZ (shape y -> scene -z), thickness runs up +Y from y = 0. Narrow pieces
@@ -34,6 +39,9 @@ export function slab(poly: Outline) {
   // recomputing normals gives smooth jelly.
   geo.deleteAttribute('uv')
   geo.deleteAttribute('normal')
+  // The flat faces come out as a few huge triangles with no points inside, so
+  // they could not dent and the soft body would be hollow in the middle.
+  geo = new TessellateModifier(MAX_EDGE, 10).modify(geo)
   geo = mergeVertices(geo, 1e-4)
   geo.computeVertexNormals()
   geo.computeBoundingBox()

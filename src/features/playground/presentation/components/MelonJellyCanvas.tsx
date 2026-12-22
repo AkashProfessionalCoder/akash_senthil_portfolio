@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Focus, ZoomIn, ZoomOut } from 'lucide-react'
+import { Focus, Volume2, VolumeX, ZoomIn, ZoomOut } from 'lucide-react'
 import { createMelonJellyScene, type MelonJellyScene } from '../three/melonJellyScene'
 
 interface MelonJellyCanvasProps {
@@ -18,6 +18,17 @@ const supportsWebGL = () => {
   }
 }
 
+const MUTED_KEY = 'melon-jelly-muted'
+
+// Storage can be blocked, in which case the choice just isn't remembered.
+const readMuted = () => {
+  try {
+    return localStorage.getItem(MUTED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
 // Loaded lazily (see MelonJellyPage), so three.js stays out of the main
 // bundle and is only fetched by people who open the experiment. Never
 // rendered during prerendering: the server outputs the Suspense fallback.
@@ -26,6 +37,7 @@ export default function MelonJellyCanvas({ resetCount, onFirstInteraction, onPie
   const sceneRef = useRef<MelonJellyScene | null>(null)
   const callbacksRef = useRef({ onFirstInteraction, onPiecesChange })
   const lastResetRef = useRef(resetCount)
+  const [muted, setMuted] = useState(readMuted)
   const [failed, setFailed] = useState(() => !supportsWebGL())
 
   useEffect(() => {
@@ -41,6 +53,7 @@ export default function MelonJellyCanvas({ resetCount, onFirstInteraction, onPie
         onFirstInteraction: () => callbacksRef.current.onFirstInteraction(),
         onPiecesChange: (count) => callbacksRef.current.onPiecesChange(count),
         reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+        muted: readMuted(),
       })
     } catch {
       Promise.resolve().then(() => setFailed(true))
@@ -61,6 +74,15 @@ export default function MelonJellyCanvas({ resetCount, onFirstInteraction, onPie
     sceneRef.current?.reset()
   }, [resetCount])
 
+  useEffect(() => {
+    sceneRef.current?.setMuted(muted)
+    try {
+      localStorage.setItem(MUTED_KEY, muted ? '1' : '0')
+    } catch {
+      // Not remembered; see readMuted.
+    }
+  }, [muted])
+
   if (failed) {
     return (
       <div className="absolute inset-0 flex items-center justify-center px-6 text-center text-sm" style={{ color: '#6b675f' }}>
@@ -73,6 +95,7 @@ export default function MelonJellyCanvas({ resetCount, onFirstInteraction, onPie
     { label: 'Zoom in', icon: ZoomIn, onClick: () => sceneRef.current?.zoomBy(1 / 1.25) },
     { label: 'Zoom out', icon: ZoomOut, onClick: () => sceneRef.current?.zoomBy(1.25) },
     { label: 'Reset view', icon: Focus, onClick: () => sceneRef.current?.resetView() },
+    { label: muted ? 'Turn sound on' : 'Turn sound off', icon: muted ? VolumeX : Volume2, onClick: () => setMuted((m) => !m) },
   ]
 
   return (

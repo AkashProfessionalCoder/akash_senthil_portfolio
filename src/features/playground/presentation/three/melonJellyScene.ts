@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { HEIGHT } from './melonJelly/dimensions'
+import { createJellyAudio } from './melonJelly/jellyAudio'
 import { JellyPiece } from './melonJelly/jellyPiece'
 import { createJellyMaterial } from './melonJelly/material'
 import {
@@ -34,6 +35,7 @@ export interface MelonJellyScene {
   zoomBy: (factor: number) => void
   /** Puts the camera back to its starting angle and distance. */
   resetView: () => void
+  setMuted: (muted: boolean) => void
   dispose: () => void
 }
 
@@ -43,6 +45,8 @@ export interface MelonJellyOptions {
   /** Called whenever the number of pieces changes. */
   onPiecesChange?: (count: number) => void
   reducedMotion?: boolean
+  /** Start with the sound off. */
+  muted?: boolean
 }
 
 const MAX_PIECES = 32
@@ -55,13 +59,20 @@ const CUT_SPEED = 0.4
 
 const BACKGROUND = '#f1f0ec'
 
-// Hold a piece this long (seconds) without moving to pick it up.
+// Hold a piece this long (seconds) without moving and it counts as a squash:
+// moving after that stretches the piece instead of cutting it.
 const HOLD_TIME = 0.2
 // A press that moves further than this (CSS pixels) before then is a knife stroke.
 const HOLD_SLOP = 10
 // How far (scene units) a press may miss a piece and still pick it up, so
 // even tiny pieces are easy to grab.
 const PICK_SLACK = 0.35
+// The deepest squash, as a fraction of the piece's height, and how quickly a
+// held press gets there (per second).
+const SQUASH_DEPTH = 0.68
+const SQUASH_RATE = 2
+const POKE = 11
+const SQUASH_HOP = 4
 const MIN_ZOOM = 0.45
 const MAX_ZOOM = 2.2
 
@@ -86,7 +97,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   canvas.style.cursor = 'crosshair'
   canvas.setAttribute(
     'aria-label',
-    'Interactive 3D jelly watermelon. Swipe across it to cut it, grab any spot and pull to stretch and move it, use two fingers to spin it, tap it to make it wobble.',
+    'Interactive 3D jelly watermelon. Tap it to poke it, press and hold to squash it, then pull to stretch and move it. Swipe across it to cut it, and use two fingers to spin it.',
   )
   canvas.setAttribute('role', 'img')
   container.appendChild(canvas)
@@ -147,6 +158,8 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   turntable.add(body)
 
   const material = createJellyMaterial()
+  const audio = createJellyAudio()
+  audio.setMuted(options.muted ?? false)
   let pieces: JellyPiece[] = []
 
   function removePiece(piece: JellyPiece) {
@@ -314,6 +327,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     })
     if (!changed) return
     pieces = next
+    audio.slice()
 
     // Nudge everything on each side of the cut away from the knife's line,
     // and give the fresh halves a wobble.
@@ -359,13 +373,15 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
 
   // ---- pointer input
   //
-  // Press and hold a piece (any size) without moving: after HOLD_TIME it
-  // lifts and follows the finger, stretching from the spot you grabbed.
+  // Any press on a piece starts sinking in straight away. Let go early and
+  // it's a poke; keep holding and it squashes deeper, then hops when let go.
+  // Move after HOLD_TIME and the squash becomes a stretch: the spot follows
+  // the finger while the base clings to the table, until it peels off.
   // Press and move straight away: that's the knife, which cuts every piece
   // the stroke crosses from edge to edge. Two fingers spin, tilt and pinch
   // to zoom; with a mouse, a right-button or Shift drag spins and the wheel
-  // zooms. A quick tap on a piece pokes it.
-  type Mode = 'none' | 'pending' | 'hold' | 'spin' | 'knife'
+  // zooms.
+  type Mode = 'none' | 'pending' | 'squash' | 'stretch' | 'spin' | 'knife'
   let mode: Mode = 'none'
   const pointers = new Map<number, { x: number; y: number }>()
   let primaryId = -1
@@ -374,11 +390,10 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   let spinY = 0
   let pinch = 0
   // The press waiting to become a grab or a stroke.
-  const pending: { x: number; y: number; time: number; piece: JellyPiece | null; point: THREE.Vector3 } = {
+  const pending: { x: number; y: number; time: number; point: THREE.Vector3 } = {
     x: 0,
     y: 0,
     time: 0,
-    piece: null,
     point: new THREE.Vector3(),
   }
   // Knife state: where the blade last was, whether it is over the jelly,
@@ -387,10 +402,14 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   let knifeInside = false
   let knifeEntry: THREE.Vector3 | null = null
   let heldPiece: JellyPiece | null = null
-  // The grab follows the pointer on a level plane at the height it was
-  // grabbed, lifted a little while held.
+  let pressedPiece: JellyPiece | null = null
+  let hovering = false
+  let wasStuck = false
+  // The grab follows the pointer on a level plane that rises with the piece,
+  // so the held spot stays exactly under the pointer.
   const holdPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
-  const holdPoint = new THREE.Vector3()
+  const holdAt = { x: 0, y: 0 }
+  let holdHeight = 0
   let holdLift = 0
   let interacted = false
 
@@ -436,6 +455,12 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   function release() {
     heldPiece?.lattice.release()
     heldPiece = null
+    endPress(0)
+  }
+
+  function endPress(hop: number) {
+    pressedPiece?.lattice.endPress(hop)
+    pressedPiece = null
   }
 
   function pointerCentre() {
@@ -464,22 +489,44 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     lastMoveTime = performance.now()
   }
 
-  function startHold() {
-    const piece = pending.piece
+  function startStretch(x: number, y: number) {
+    const piece = pressedPiece
     if (!piece) return
-    mode = 'hold'
+    endPress(0)
+    mode = 'stretch'
     heldPiece = piece
-    const p = toBody(pending.point)
-    piece.lattice.grab(p)
-    holdPoint.copy(p)
+    piece.lattice.grab(toBody(pending.point))
+    piece.lattice.stick()
+    wasStuck = piece.lattice.isStuck
+    holdHeight = pending.point.y
     holdLift = 0
-    holdPlane.set(new THREE.Vector3(0, 1, 0), -pending.point.y)
+    holdAt.x = x
+    holdAt.y = y
     canvas.style.cursor = 'grabbing'
-    // A little squeeze to show it's been picked up.
-    piece.lattice.kick(p, new THREE.Vector3(0, -1.2, 0), 0.7)
+    audio.squish(0.5)
+  }
+
+  // Where the held spot should be: under the pointer, at the lifted height.
+  function followPointer() {
+    if (!heldPiece) return
+    holdPlane.constant = -(holdHeight + holdLift)
+    setRay(holdAt.x, holdAt.y)
+    const w = raycaster.ray.intersectPlane(holdPlane, new THREE.Vector3())
+    if (!w) return
+    const p = toBody(w)
+    // Keep it within reach of the camera.
+    const center = layoutCenter()
+    const off = new THREE.Vector2(p.x - center.x, p.z - center.y)
+    if (off.length() > 4.2) {
+      off.setLength(4.2)
+      p.x = center.x + off.x
+      p.z = center.y + off.y
+    }
+    heldPiece.lattice.grabTarget.copy(p)
   }
 
   function startKnife(x: number, y: number) {
+    endPress(0)
     mode = 'knife'
     const p = knifePoint(x, y)
     knifeLast = p
@@ -522,6 +569,9 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       // Capture can fail if the pointer is already gone; carry on without it.
     }
     noteInteraction()
+    audio.unlock()
+    // Touching the jelly stops it turning.
+    velY = 0
     if (pointers.size >= 2) {
       startSpin()
       return
@@ -537,14 +587,21 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     pending.x = e.clientX
     pending.y = e.clientY
     pending.time = now
-    pending.piece = hit ? hit.piece : null
-    if (hit) pending.point.copy(hit.point)
+    if (hit) {
+      pending.point.copy(hit.point)
+      pressedPiece = hit.piece
+      hit.piece.lattice.press(toBody(hit.point))
+    }
   }
 
   function onPointerMove(e: PointerEvent) {
     if (!pointers.has(e.pointerId)) {
       // Hovering with a mouse: a hand over the jelly, the knife elsewhere.
-      if (pointers.size === 0 && e.pointerType === 'mouse') canvas.style.cursor = pickPiece(e.clientX, e.clientY) ? 'grab' : 'crosshair'
+      if (pointers.size === 0 && e.pointerType === 'mouse') {
+        hovering = pickPiece(e.clientX, e.clientY) !== null
+        lastInteraction = now
+        canvas.style.cursor = hovering ? 'grab' : 'crosshair'
+      }
       return
     }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
@@ -575,22 +632,16 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       }
     } else if (mode === 'knife') {
       knifeMove(e.clientX, e.clientY)
-    } else if (mode === 'hold' && heldPiece) {
-      setRay(e.clientX, e.clientY)
-      const w = raycaster.ray.intersectPlane(holdPlane, new THREE.Vector3())
-      if (!w) return
-      const p = toBody(w)
-      // Keep it within reach of the camera.
-      const center = layoutCenter()
-      const off = new THREE.Vector2(p.x - center.x, p.z - center.y)
-      if (off.length() > 4.2) {
-        off.setLength(4.2)
-        p.x = center.x + off.x
-        p.z = center.y + off.y
-      }
-      holdPoint.copy(p)
-      lastMoveTime = performance.now()
+    } else if (mode === 'squash') {
+      if (Math.hypot(e.clientX - pending.x, e.clientY - pending.y) > HOLD_SLOP) startStretch(e.clientX, e.clientY)
+    } else if (mode === 'stretch') {
+      holdAt.x = e.clientX
+      holdAt.y = e.clientY
     }
+  }
+
+  function onPointerLeave() {
+    hovering = false
   }
 
   function onPointerUp(e: PointerEvent) {
@@ -611,10 +662,19 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     if (e.pointerId !== primaryId) return
     primaryId = -1
 
-    if (mode === 'pending' && pending.piece) {
-      // A tap: press the spot down and let it bounce.
-      pending.piece.lattice.kick(toBody(pending.point), new THREE.Vector3(0, -2.6, 0), 0.9)
-    } else if (mode === 'hold') {
+    if (e.type === 'pointercancel') {
+      release()
+    } else if (mode === 'pending' && pressedPiece) {
+      const piece = pressedPiece
+      endPress(0)
+      piece.lattice.poke(toBody(pending.point), POKE)
+      audio.squish(0.3)
+    } else if (mode === 'squash' && pressedPiece) {
+      const depth = pressedPiece.lattice.pressDepth / SQUASH_DEPTH
+      endPress(SQUASH_HOP)
+      audio.boing(depth)
+    } else if (mode === 'stretch') {
+      if (heldPiece?.lattice.isStuck) audio.boing(0.6)
       release()
     }
     // A stroke that ends on the jelly cuts nothing more: only full crossings cut.
@@ -642,6 +702,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   canvas.addEventListener('pointermove', onPointerMove)
   canvas.addEventListener('pointerup', onPointerUp)
   canvas.addEventListener('pointercancel', onPointerUp)
+  canvas.addEventListener('pointerleave', onPointerLeave)
   canvas.addEventListener('lostpointercapture', onPointerUp)
   canvas.addEventListener('contextmenu', onContextMenu)
   canvas.addEventListener('wheel', onWheel, { passive: false })
@@ -705,6 +766,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
               // The dent: the near side of each piece is knocked inwards,
               // harder for a harder hit, then springs back and wobbles.
               const dent = Math.min(-closing, 6) * 0.55
+              audio.plop(Math.min(1, -closing / 4))
               const radius = 0.55
               a.lattice.kick(contact, new THREE.Vector3(-n.x * dent, -0.15 * dent, -n.y * dent), radius)
               b.lattice.kick(contact, new THREE.Vector3(n.x * dent, -0.15 * dent, n.y * dent), radius)
@@ -743,6 +805,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     // Fixed small substeps keep the simulation stable at any frame rate.
     const sub = Math.max(1, Math.ceil(frameDt / (1 / 240)))
     const dt = frameDt / sub
+    followPointer()
     for (let i = 0; i < sub; i++) update(dt)
     separate()
     for (const p of pieces) p.refresh()
@@ -754,14 +817,20 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   function update(dt: number) {
     now += dt
 
-    // A press held still on a piece long enough picks it up.
-    if (mode === 'pending' && pending.piece && now - pending.time >= HOLD_TIME) {
-      if (pieces.includes(pending.piece)) startHold()
-      else mode = 'none'
+    // A press sinks in from the moment it lands.
+    if (pressedPiece) {
+      const age = now - pending.time
+      pressedPiece.lattice.pressDepth = SQUASH_DEPTH * (1 - Math.exp(-SQUASH_RATE * age))
+      if (mode === 'pending' && age >= HOLD_TIME) {
+        mode = 'squash'
+        audio.squish(0.8)
+      }
     }
 
-    // Spin: inertia after a flick, and a slow idle turn when left alone.
-    if (mode !== 'spin') {
+    // Spin: inertia after a flick, and a slow idle turn when left alone. The
+    // jelly never turns while it's being touched or hovered.
+    if (mode !== 'none' || hovering) lastInteraction = now
+    if (mode === 'none') {
       rotY += velY * dt
       velY *= Math.exp(-dt * 2.2)
       const idleFor = now - lastInteraction
@@ -770,10 +839,12 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     turntable.rotation.y = rotY
     elevation += (targetElevation - elevation) * Math.min(1, dt * 8)
 
-    // The held spot rises a little while held and tracks the pointer.
+    // The held piece lifts once its base has peeled off the table.
     if (heldPiece) {
-      holdLift += (GRAB_LIFT - holdLift) * Math.min(1, dt * 10)
-      heldPiece.lattice.grabTarget.set(holdPoint.x, holdPoint.y + holdLift, holdPoint.z)
+      const stuck = heldPiece.lattice.isStuck
+      if (wasStuck && !stuck) audio.pop()
+      wasStuck = stuck
+      holdLift += (GRAB_LIFT * (stuck ? 0.5 : 1) - holdLift) * Math.min(1, dt * 10)
     }
 
     // Keep the pieces, however spread out, centred on the turntable (but
@@ -810,6 +881,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       buildWhole(true)
     },
     zoomBy,
+    setMuted: audio.setMuted,
     resetView() {
       rotY = -2.6
       velY = 0
@@ -824,10 +896,12 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       canvas.removeEventListener('pointermove', onPointerMove)
       canvas.removeEventListener('pointerup', onPointerUp)
       canvas.removeEventListener('pointercancel', onPointerUp)
+      canvas.removeEventListener('pointerleave', onPointerLeave)
       canvas.removeEventListener('lostpointercapture', onPointerUp)
       canvas.removeEventListener('contextmenu', onContextMenu)
       canvas.removeEventListener('wheel', onWheel)
       resizeObserver.disconnect()
+      audio.dispose()
       for (const piece of pieces) piece.dispose()
       pieces = []
       material.dispose()

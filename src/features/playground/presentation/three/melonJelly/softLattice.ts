@@ -19,7 +19,7 @@ const CELL = 0.26
 const LAYERS = 2
 const GRAVITY = -14
 // Spring stiffness and damping between neighbouring particles (per unit mass).
-const SPRING_K = 900
+const SPRING_K = 620
 const SPRING_C = 3.5
 // Pull back towards the best-fit rest shape: the jelly's overall wobble.
 const SHAPE_K = 140
@@ -27,10 +27,28 @@ const SHAPE_K = 140
 const AIR_DRAG = 0.35
 // Fraction of sliding speed lost per simulation step while touching the table.
 const FRICTION = 0.03
-const GRAB_RADIUS = 0.5
-const GRAB_K = 700
-const GRAB_C = 38
+const GRAB_RADIUS = .55
+const GRAB_K = 2600
+const GRAB_C = 70
 export const GRAB_LIFT = 0.32
+// The furthest a grab pulls a particle from where it is, so a wild fling
+// stretches the jelly without tearing the lattice inside out.
+const GRAB_REACH = 0.9
+// While held, the pull back to the rest shape eases off so it can stretch:
+// most while the base is still stuck to the table.
+const SHAPE_K_HELD = 80
+const SHAPE_K_STUCK = 25
+// How strongly each cell resists losing or gaining volume. This is what
+// makes the sides bulge when the top is pressed down.
+const VOLUME_K = 420
+// A finger pressing down from above.
+const PRESS_RADIUS = 0.95
+const PRESS_K = 5200
+const PRESS_C = 60
+// The base clings to the table until a particle is dragged this far.
+const STICK_K = 300
+const STICK_C = 8
+const STICK_BREAK = .19
 
 type Quat = [number, number, number, number]
 
@@ -72,6 +90,15 @@ export class SoftLattice {
   // Grabbed particles: index, pull weight, offset from the grab point.
   grabbed: { i: number; w: number; ox: number; oy: number; oz: number }[] = []
   readonly grabTarget = new THREE.Vector3()
+  // Pressed particles: index, weight, and height when the press began.
+  private pressed: { i: number; w: number; y: number }[] = []
+  /** How deep the press is, as a fraction of the piece's height (0 to 1). */
+  pressDepth = 0
+  // Base particles clinging to the table, and where they cling.
+  private stuck: { i: number; x: number; z: number }[] = []
+  private stuckAtStart = 0
+  private readonly cells: Uint32Array
+  private readonly cellVolume: Float32Array
 
   constructor(rest: Float32Array, place: (v: THREE.Vector3) => THREE.Vector3) {
     const vertexCount = rest.length / 3
@@ -192,6 +219,14 @@ export class SoftLattice {
       )
       this.stiff[s] = k
       s++
+    }
+
+    this.cells = new Uint32Array(cellCorners.size * 8)
+    this.cellVolume = new Float32Array(cellCorners.size).fill(sx * sy * sz)
+    let cellAt = 0
+    for (const cs of cellCorners.values()) {
+      this.cells.set(cs, cellAt)
+      cellAt += 8
     }
 
     // Trilinear skinning weights.
@@ -337,6 +372,69 @@ export class SoftLattice {
 
   release() {
     this.grabbed = []
+    this.stuck = []
+  }
+
+  /** Starts pressing down around `point`; set pressDepth to push deeper. */
+  press(point: THREE.Vector3) {
+    this.pressed = []
+    this.pressDepth = 0
+    const p = this.pos
+    let extent = 0
+    for (let n = 0; n < this.count; n++) {
+      extent = Math.max(extent, Math.hypot(p[n * 3] - this.center.x, p[n * 3 + 2] - this.center.z))
+    }
+    // A finger covers a small piece whole, so it goes down evenly like a
+    // cushion; a dent on one side would only tip it over.
+    const even = THREE.MathUtils.clamp((1.1 - extent) / 0.4, 0, 1)
+    for (let n = 0; n < this.count; n++) {
+      const d = Math.min(1, Math.hypot(p[n * 3] - point.x, p[n * 3 + 2] - point.z) / PRESS_RADIUS)
+      const w = THREE.MathUtils.lerp((1 - d * d) ** 2, 1, even)
+      if (w > 0) this.pressed.push({ i: n, w, y: p[n * 3 + 1] })
+    }
+    // The base grips the table, so pressing near an edge squashes the piece
+    // instead of tipping it over.
+    this.stick()
+  }
+
+  /** Lets go of a press. `hop` is the upward speed given to a full squash. */
+  endPress(hop: number) {
+    for (const pr of this.pressed) this.vel[pr.i * 3 + 1] += hop * this.pressDepth * pr.w
+    this.pressed = []
+    this.pressDepth = 0
+    this.stuck = []
+  }
+
+  /** Glues whatever touches the table to it, until it is pulled off. */
+  stick() {
+    this.stuck = []
+    const p = this.pos
+    for (let n = 0; n < this.count; n++) {
+      if (p[n * 3 + 1] < 0.03) this.stuck.push({ i: n, x: p[n * 3], z: p[n * 3 + 2] })
+    }
+    this.stuckAtStart = this.stuck.length
+  }
+
+  get isStuck() {
+    return this.stuck.length > 0
+  }
+
+  /** Knocks a spot in and sends a ring rippling out from it. */
+  poke(point: THREE.Vector3, strength: number) {
+    const p = this.pos
+    const v = this.vel
+    for (let n = 0; n < this.count; n++) {
+      const dx = p[n * 3] - point.x
+      const dz = p[n * 3 + 2] - point.z
+      const d = Math.hypot(dx, dz)
+      const inner = Math.max(0, 1 - d / 0.7)
+      const ring = Math.exp(-(((d - 0.8) / 0.35) ** 2))
+      v[n * 3 + 1] += strength * (ring * 0.35 - inner)
+      if (d > 1e-4) {
+        v[n * 3] += (dx / d) * strength * ring * 0.3
+        v[n * 3 + 2] += (dz / d) * strength * ring * 0.3
+      }
+    }
   }
 
   /** Adds `impulse` (a velocity) to particles near `point`, fading out. */
@@ -400,12 +498,14 @@ export class SoftLattice {
       v[b + 2] -= uz * f
     }
 
+    this.keepVolume(dt)
+
     // Shape matching as a spring: every particle is pulled towards where the
     // rest shape, best fitted to the particles right now, says it belongs.
     this.updateFrame()
     const R = quatCols(this.rotation)
     const c = this.center
-    const ks = SHAPE_K * dt
+    const ks = (!this.grabbed.length ? SHAPE_K : this.stuck.length ? SHAPE_K_STUCK : SHAPE_K_HELD) * dt
     for (let n = 0; n < this.count; n++) {
       const qx = this.rel[n * 3]
       const qy = this.rel[n * 3 + 1]
@@ -419,9 +519,42 @@ export class SoftLattice {
     for (const gr of this.grabbed) {
       const n = gr.i * 3
       const w = gr.w * dt
-      v[n] += (GRAB_K * (this.grabTarget.x + gr.ox - p[n]) - GRAB_C * v[n]) * w
-      v[n + 1] += (GRAB_K * (this.grabTarget.y + gr.oy - p[n + 1]) - GRAB_C * v[n + 1]) * w
-      v[n + 2] += (GRAB_K * (this.grabTarget.z + gr.oz - p[n + 2]) - GRAB_C * v[n + 2]) * w
+      let dx = this.grabTarget.x + gr.ox - p[n]
+      let dy = this.grabTarget.y + gr.oy - p[n + 1]
+      let dz = this.grabTarget.z + gr.oz - p[n + 2]
+      const d = Math.hypot(dx, dy, dz)
+      if (d > GRAB_REACH) {
+        const k = GRAB_REACH / d
+        dx *= k
+        dy *= k
+        dz *= k
+      }
+      v[n] += (GRAB_K * dx - GRAB_C * v[n]) * w
+      v[n + 1] += (GRAB_K * dy - GRAB_C * v[n + 1]) * w
+      v[n + 2] += (GRAB_K * dz - GRAB_C * v[n + 2]) * w
+    }
+
+    // A pressing finger only pushes: it never pulls the jelly back up.
+    for (const pr of this.pressed) {
+      const n = pr.i * 3 + 1
+      const over = p[n] - pr.y * (1 - this.pressDepth * pr.w)
+      if (over > 0) v[n] -= (PRESS_K * over + PRESS_C * v[n]) * pr.w * dt
+    }
+
+    // The base clings, peeling away particle by particle. Once most of it
+    // has let go, the rest comes off at once.
+    if (this.stuck.length) {
+      this.stuck = this.stuck.filter((st) => {
+        const n = st.i * 3
+        const dx = st.x - p[n]
+        const dz = st.z - p[n + 2]
+        if (Math.hypot(dx, p[n + 1], dz) > STICK_BREAK) return false
+        v[n] += (STICK_K * dx - STICK_C * v[n]) * dt
+        v[n + 1] -= (STICK_K * p[n + 1] + STICK_C * v[n + 1]) * dt
+        v[n + 2] += (STICK_K * dz - STICK_C * v[n + 2]) * dt
+        return true
+      })
+      if (this.stuck.length < this.stuckAtStart * 0.45) this.stuck = []
     }
 
     const drag = Math.exp(-AIR_DRAG * dt)
@@ -440,6 +573,63 @@ export class SoftLattice {
         if (v[n + 1] < 0) v[n + 1] = v[n + 1] < -1 ? v[n + 1] * -0.15 : 0
         v[n] *= 1 - FRICTION
         v[n + 2] *= 1 - FRICTION
+      }
+    }
+  }
+
+  // Each cell pushes its corners apart when squeezed and draws them in when
+  // stretched, along the gradient of its volume.
+  private keepVolume(dt: number) {
+    const p = this.pos
+    const v = this.vel
+    const C = this.cells
+    for (let c = 0; c < this.cellVolume.length; c++) {
+      // Average edge vectors of the cell along x (e), y (f) and z (g).
+      let ex = 0
+      let ey = 0
+      let ez = 0
+      let fx = 0
+      let fy = 0
+      let fz = 0
+      let gx = 0
+      let gy = 0
+      let gz = 0
+      for (let k = 0; k < 8; k++) {
+        const n = C[c * 8 + k] * 3
+        const si = k & 1 ? 0.25 : -0.25
+        const sk = k & 2 ? 0.25 : -0.25
+        const sj = k & 4 ? 0.25 : -0.25
+        ex += p[n] * si
+        ey += p[n + 1] * si
+        ez += p[n + 2] * si
+        fx += p[n] * sj
+        fy += p[n + 1] * sj
+        fz += p[n + 2] * sj
+        gx += p[n] * sk
+        gy += p[n + 1] * sk
+        gz += p[n + 2] * sk
+      }
+      // Gradients: f x g, g x e and e x f.
+      const ax = fy * gz - fz * gy
+      const ay = fz * gx - fx * gz
+      const az = fx * gy - fy * gx
+      const bx = gy * ez - gz * ey
+      const by = gz * ex - gx * ez
+      const bz = gx * ey - gy * ex
+      const cx = ey * fz - ez * fy
+      const cy = ez * fx - ex * fz
+      const cz = ex * fy - ey * fx
+      const rest = this.cellVolume[c]
+      const change = THREE.MathUtils.clamp((ex * ax + ey * ay + ez * az) / rest - 1, -0.8, 0.8)
+      const f = (-VOLUME_K * change * dt) / rest
+      for (let k = 0; k < 8; k++) {
+        const n = C[c * 8 + k] * 3
+        const si = k & 1 ? 0.25 : -0.25
+        const sk = k & 2 ? 0.25 : -0.25
+        const sj = k & 4 ? 0.25 : -0.25
+        v[n] += f * (ax * si + bx * sj + cx * sk)
+        v[n + 1] += f * (ay * si + by * sj + cy * sk)
+        v[n + 2] += f * (az * si + bz * sj + cz * sk)
       }
     }
   }
