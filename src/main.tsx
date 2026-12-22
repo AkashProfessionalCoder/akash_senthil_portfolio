@@ -17,14 +17,23 @@ const app = (
   </StrictMode>
 )
 
-// The production build prerenders the page into this same container (see
-// entry-server.tsx and scripts/prerender.ts), so it already holds markup by
+// The production build prerenders each route into this same container (see
+// entry-server.tsx and scripts/prerender.mjs), so it already holds markup by
 // the time this script runs. Hydrate onto it instead of replacing it, so the
 // prerendered content stays in place rather than flashing and remounting.
+// The container's data-route says which route the markup is for; if that
+// isn't the page being opened (say a host served the home page's HTML for
+// another URL), hydrating would mismatch, so clear it and render fresh.
 // In dev, and if prerendering was skipped for any reason, the container is
 // empty and this falls back to a normal client render.
-if (container.hasChildNodes()) {
+const normalizePath = (path: string) => (path.length > 1 ? path.replace(/\/+$/, '') : path)
+const prerenderedRoute = container.dataset.route
+const markupMatchesRoute =
+  prerenderedRoute === undefined || normalizePath(prerenderedRoute) === normalizePath(window.location.pathname)
+
+if (container.hasChildNodes() && markupMatchesRoute) {
   hydrateRoot(container, app)
 } else {
+  container.replaceChildren()
   createRoot(container).render(app)
 }

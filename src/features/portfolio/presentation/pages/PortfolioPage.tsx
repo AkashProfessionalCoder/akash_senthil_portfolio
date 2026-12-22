@@ -1,4 +1,5 @@
-import React from 'react'
+import React, { useEffect } from 'react'
+import { useLocation } from 'react-router-dom'
 import { usePortfolio } from '../hooks/usePortfolio'
 import { Hero } from '../components/Hero'
 import { Impact } from '../components/Impact'
@@ -8,12 +9,31 @@ import { Notes } from '../components/Notes'
 import { Community } from '../components/Community'
 import { Contact } from '../components/Contact'
 import { useActiveSection } from '@core/hooks/useActiveSection'
+import { PlaygroundSection } from '@features/playground/presentation/components/PlaygroundSection'
+import { playgroundExperiments } from '@features/playground/data/playgroundExperiments'
+
+const SECTION_IDS = ['hero', 'engineering', 'experience', 'writing', 'playground', 'community', 'contact']
 
 export const PortfolioPage: React.FC = () => {
   const { data, isLoading, error } = usePortfolio()
 
+  const { hash } = useLocation()
+
   // Track the active section for the navbar scroll indicator
-  useActiveSection(['hero', 'engineering', 'experience', 'writing', 'community', 'contact'])
+  useActiveSection(SECTION_IDS)
+
+  // Coming back from another route with a hash (e.g. "/#playground" from a
+  // playground experiment), scroll to that section once the page has content.
+  useEffect(() => {
+    if (!data || !hash) return
+    const frame = requestAnimationFrame(() => {
+      const element = document.getElementById(decodeURIComponent(hash.slice(1)))
+      if (!element) return
+      const top = element.getBoundingClientRect().top + window.scrollY - 80 // sticky navbar
+      window.scrollTo({ top, behavior: 'instant' })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [data, hash])
 
   if (isLoading) {
     return (
@@ -46,6 +66,7 @@ export const PortfolioPage: React.FC = () => {
       <Journey journey={data.journey} />
       <Toolbox skills={data.skills} />
       <Notes notes={data.notes} />
+      <PlaygroundSection experiments={playgroundExperiments} />
       <Community data={data.community} />
       <Contact />
     </div>
