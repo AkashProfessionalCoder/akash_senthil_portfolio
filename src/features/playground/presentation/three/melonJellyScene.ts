@@ -1,32 +1,26 @@
 import * as THREE from 'three'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
+import { chooseCut, splitBlock, type CutHit } from './melonJelly/cutting'
 import { HEIGHT } from './melonJelly/dimensions'
 import { createJellyAudio } from './melonJelly/jellyAudio'
 import { JellyPiece } from './melonJelly/jellyPiece'
+import { createJuice } from './melonJelly/juice'
 import { createJellyMaterial } from './melonJelly/material'
-import {
-  insideConvex,
-  nearestOnConvex,
-  outlineArea,
-  outlineWidth,
-  overlapPush,
-  segmentTouches,
-  splitConvex,
-  wedgeOutline,
-} from './melonJelly/outline'
+import { nearestOnConvex, overlapPush, wedgeOutline } from './melonJelly/outline'
 import { GRAB_LIFT } from './melonJelly/softLattice'
+import { support } from './melonJelly/stacking'
 
 // A glossy jelly watermelon wedge that you can grab, stretch, fling and cut.
 //
-// Everything is built in code. Every piece of jelly is a convex outline in
-// one shared "shape space" (the flat plane of the original wedge), extruded
-// into a rounded slab. The colour bands (red flesh, cream, lime, striped
-// rind) and the seeds are painted per pixel from where each point sits in
-// that space, so wherever you cut, the inside of each piece shows the right
-// layers. Each piece is a soft body (see SoftLattice below): grab any spot
-// and that spot follows your finger while the rest stretches after it and
-// wobbles back. A knife swipe becomes a vertical plane; each piece it
-// crosses is clipped into two convex halves, which become new soft bodies.
+// Everything is built in code. Every piece of jelly is a block: a convex
+// outline in one shared "shape space" (the flat plane of the original wedge)
+// and the heights it runs between, made into a rounded slab. The colour bands
+// (red flesh, cream, lime, striped rind) and the seeds are painted per pixel
+// from where each point sits in that space, so wherever you cut, the inside
+// of each piece shows the right layers. Each piece is a soft body (see
+// SoftLattice). A knife swipe slices level across a side, or upright across
+// the top (see cutting.ts); the halves become new soft bodies, which can
+// rest on and slide off each other (see stacking.ts).
 
 export interface MelonJellyScene {
   /** Puts the wedge back together in one piece. */
@@ -50,12 +44,12 @@ export interface MelonJellyOptions {
 }
 
 const MAX_PIECES = 32
-// A cut that would leave a piece narrower than this is ignored for that piece.
-const MIN_PIECE_WIDTH = 0.16
-const MIN_PIECE_AREA = 0.04
 // How fast (scene units per second) the two sides of a cut slide apart
 // before friction stops them.
-const CUT_SPEED = 0.4
+const CUT_SPEED = 0.45
+// A held piece moved slower than this (units per second) climbs over others,
+// so it can be stacked; faster and it knocks them away.
+const CLIMB_SPEED = 3.2
 
 const BACKGROUND = '#f1f0ec'
 
@@ -159,8 +153,11 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
 
   const material = createJellyMaterial()
   const audio = createJellyAudio()
+  const juice = createJuice(body)
   audio.setMuted(options.muted ?? false)
   let pieces: JellyPiece[] = []
+  // Which pieces rest on which, worked out once a frame.
+  let stacks: { upper: JellyPiece; lower: JellyPiece }[] = []
 
   function removePiece(piece: JellyPiece) {
     body.remove(piece.mesh)
@@ -172,20 +169,21 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     let x = 0
     let z = 0
     for (const p of pieces) {
-      a += p.area
-      x += p.lattice.center.x * p.area
-      z += p.lattice.center.z * p.area
+      a += p.mass
+      x += p.lattice.center.x * p.mass
+      z += p.lattice.center.z * p.mass
     }
     return a > 0 ? new THREE.Vector2(x / a, z / a) : new THREE.Vector2()
   }
 
   function buildWhole(drop: boolean) {
+    stacks = []
     for (const p of pieces) removePiece(p)
     pieces = []
     // Rest space is body space for the whole wedge; it can start a little
     // above the table and drop in with a wobble.
     const lift = drop ? 0.6 : 0
-    const whole = new JellyPiece(wedgeOutline(), material, (v) => v.setY(v.y + lift))
+    const whole = new JellyPiece({ outline: wedgeOutline(), y0: 0, y1: HEIGHT }, material, (v) => v.setY(v.y + lift))
     pieces.push(whole)
     body.add(whole.mesh)
     const center = layoutCenter()
@@ -277,70 +275,95 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     return body.worldToLocal(world.clone())
   }
 
-  // A body-space point in a piece's shape space (rest XZ, shape y = -z).
-  function toShape(piece: JellyPiece, bodyPoint: THREE.Vector3) {
-    const r = piece.lattice.toRest(bodyPoint)
-    return new THREE.Vector2(r.x, -r.z)
-  }
-
-  function overJelly(world: THREE.Vector3) {
-    const b = toBody(world)
-    return pieces.some((p) => insideConvex(p.outline, toShape(p, b)))
-  }
-
   // ---- the knife
-  // Cuts every piece that the stroke from `from` to `to` crosses from one
-  // edge to the other. Both ends must lie outside a piece for it to be cut,
-  // so a short swipe that stops inside the jelly cuts nothing.
-  function cut(from: THREE.Vector3, to: THREE.Vector3) {
-    const dir = to.clone().sub(from).setY(0)
-    if (dir.lengthSq() < 1e-4) return
-    const a = toBody(from)
-    const b = toBody(to)
+  type Spot = { x: number; y: number }
 
-    const next: JellyPiece[] = []
-    const fresh: JellyPiece[] = []
-    let changed = false
-    pieces.forEach((piece, index) => {
-      // Pieces so far, counting this one and the ones still to come.
-      const total = next.length + (pieces.length - index)
-      const sa = toShape(piece, a)
-      const sb = toShape(piece, b)
-      const crosses =
-        !insideConvex(piece.outline, sa) && !insideConvex(piece.outline, sb) && segmentTouches(piece.outline, sa, sb)
-      const halves = total < MAX_PIECES && crosses ? splitConvex(piece.outline, sa, sb) : null
-      const ok = halves?.every((h) => Math.abs(outlineArea(h)) > MIN_PIECE_AREA && outlineWidth(h) > MIN_PIECE_WIDTH)
-      if (!halves || !ok) {
-        next.push(piece)
-        return
+  // Cuts every piece the stroke crosses, along the line as it was drawn on
+  // the surface you can see. Both ends lie off the jelly (see knifeMove).
+  // `pace` is 1 for an ordinary swipe and more for a fast one.
+  function cut(from: Spot, to: Spot, pace: number) {
+    const SAMPLES = 32
+    const found = new Map<JellyPiece, { hits: CutHit[]; points: THREE.Vector3[]; hidden: number }>()
+    body.updateMatrixWorld()
+    for (let i = 0; i <= SAMPLES; i++) {
+      const t = i / SAMPLES
+      setRay(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+      const seen = new Set<JellyPiece>()
+      for (const hit of raycaster.intersectObjects(
+        pieces.map((p) => p.mesh),
+        false,
+      )) {
+        const piece = pieces.find((p) => p.mesh === hit.object)
+        if (!piece || seen.has(piece)) continue
+        const entry = found.get(piece) ?? { hits: [], points: [], hidden: 0 }
+        found.set(piece, entry)
+        if (seen.size === 0) {
+          const point = toBody(hit.point)
+          entry.points.push(point)
+          entry.hits.push({ rest: piece.lattice.toRest(point), up: hit.face?.normal.y ?? 0 })
+        } else entry.hidden++
+        seen.add(piece)
       }
-      changed = true
-      for (const half of halves) {
-        // The new piece starts exactly where that part of the parent is,
-        // following the parent's current position and turn.
-        const child = new JellyPiece(half, material, (v) => v.copy(piece.lattice.fromRest(v)))
-        next.push(child)
-        fresh.push(child)
-        body.add(child.mesh)
-      }
-      removePiece(piece)
-    })
-    if (!changed) return
-    pieces = next
-    audio.slice()
-
-    // Nudge everything on each side of the cut away from the knife's line,
-    // and give the fresh halves a wobble.
-    const d = new THREE.Vector2(b.x - a.x, b.z - a.z).normalize()
-    const n = new THREE.Vector2(-d.y, d.x)
-    const speed = CUT_SPEED
-    for (const p of pieces) {
-      const c = p.lattice.center
-      const side = Math.sign(d.x * (c.z - a.z) - d.y * (c.x - a.x)) || 1
-      p.lattice.push(n.x * side * speed, 0, n.y * side * speed)
-      if (fresh.includes(p)) p.lattice.kick(c, new THREE.Vector3(0, -1.6, 0), p.radius * 1.2)
     }
-    options.onPiecesChange?.(pieces.length)
+
+    // The plane the blade sweeps out from the eye.
+    const eye = toBody(camera.position)
+    const ray = (at: Spot) => {
+      setRay(at.x, at.y)
+      return toBody(raycaster.ray.at(1, new THREE.Vector3())).sub(eye)
+    }
+    const swept = ray(from).cross(ray(to)).normalize()
+    const slope = Math.abs(to.y - from.y) / Math.max(1, Math.abs(to.x - from.x))
+
+    let changed = false
+    for (const [piece, { hits, points, hidden }] of found) {
+      // Only pieces the stroke is mostly seen to cross, not ones behind.
+      if (knifeMade.has(piece) || hits.length < 2 || hidden > hits.length || pieces.length >= MAX_PIECES) continue
+      const L = piece.lattice
+      const middle = points[Math.floor(points.length / 2)]
+      const choice = chooseCut(
+        hits,
+        slope,
+        L.turnToRest(middle.clone().sub(eye)),
+        L.turnToRest(swept),
+        Math.abs(L.upright) > 0.85,
+      )
+      const halves = choice && splitBlock(piece.block, choice)
+      if (!halves) continue
+      changed = true
+      // Each half starts exactly where that part of the parent is, following
+      // the parent's current position and turn.
+      const [a, b] = halves.map((half) => new JellyPiece(half, material, (v) => v.copy(L.fromRest(v))))
+      pieces.splice(pieces.indexOf(piece), 1, a, b)
+      body.add(a.mesh, b.mesh)
+      knifeMade.add(a).add(b)
+      removePiece(piece)
+      const speed = CUT_SPEED * pace
+      if (choice.kind === 'level') {
+        // The top slides along with the blade and settles a little off-centre.
+        const along = points[points.length - 1].clone().sub(points[0]).setY(0).normalize()
+        const [upper, lower] = a.lattice.center.y > b.lattice.center.y ? [a, b] : [b, a]
+        upper.lattice.push(along.x * speed * 1.6, 0.9, along.z * speed * 1.6)
+        lower.lattice.push(-along.x * speed * 0.4, 0, -along.z * speed * 0.4)
+      } else {
+        const apart = b.lattice.center.clone().sub(a.lattice.center)
+        const line = L.fromRest(new THREE.Vector3(choice.b.x, 0, -choice.b.y)).sub(
+          L.fromRest(new THREE.Vector3(choice.a.x, 0, -choice.a.y)),
+        )
+        const n = new THREE.Vector3(-line.z, 0, line.x).normalize()
+        if (n.dot(apart) < 0) n.negate()
+        a.lattice.push(-n.x * speed, 0, -n.z * speed)
+        b.lattice.push(n.x * speed, 0, n.z * speed)
+        for (const half of [a, b]) half.lattice.kick(half.lattice.center, new THREE.Vector3(0, -1.6, 0), half.radius * 1.2)
+      }
+      if (!reducedMotion) juice.spray(points[0], points[points.length - 1], Math.round(8 + 8 * pace), 0.7 + 0.4 * pace)
+    }
+    if (changed) {
+      stacks = []
+      audio.slice()
+      options.onPiecesChange?.(pieces.length)
+    }
+    return changed
   }
 
   // Knife trail points, in CSS pixels, with the time they were added.
@@ -351,6 +374,21 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     const w = container.clientWidth
     const h = container.clientHeight
     trailCtx.clearRect(0, 0, w, h)
+
+    // The cut so far, drawn straight from where the blade went in.
+    if (mode === 'knife' && knifeEntry && knifeLast) {
+      const rect = canvas.getBoundingClientRect()
+      trailCtx.lineCap = 'round'
+      trailCtx.shadowColor = 'rgba(60, 10, 20, 0.45)'
+      trailCtx.shadowBlur = 5
+      trailCtx.strokeStyle = 'rgba(255, 255, 255, 0.95)'
+      trailCtx.lineWidth = 2
+      trailCtx.beginPath()
+      trailCtx.moveTo(knifeEntry.x - rect.left, knifeEntry.y - rect.top)
+      trailCtx.lineTo(knifeLast.x - rect.left, knifeLast.y - rect.top)
+      trailCtx.stroke()
+      trailCtx.shadowBlur = 0
+    }
 
     const life = 0.22
     while (trailPoints.length && now - trailPoints[0].t > life) trailPoints.shift()
@@ -396,11 +434,16 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     time: 0,
     point: new THREE.Vector3(),
   }
-  // Knife state: where the blade last was, whether it is over the jelly,
-  // and where it came in (only set when it entered from outside).
-  let knifeLast: THREE.Vector3 | null = null
+  // Knife state (CSS pixels): where the blade last was, whether it is over
+  // the jelly, and where it came in (only set when it entered from outside).
+  let knifeLast: Spot | null = null
   let knifeInside = false
-  let knifeEntry: THREE.Vector3 | null = null
+  let knifeEntry: (Spot & { time: number }) | null = null
+  // The last spot this stroke touched without cutting anything yet.
+  // Halves made by this stroke: the same stroke never cuts them again, even if
+  // they slide back under the blade.
+  const knifeMade = new Set<JellyPiece>()
+  let knifeTouched: { piece: JellyPiece; point: THREE.Vector3 } | null = null
   let heldPiece: JellyPiece | null = null
   let pressedPiece: JellyPiece | null = null
   let hovering = false
@@ -411,6 +454,12 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   const holdAt = { x: 0, y: 0 }
   let holdHeight = 0
   let holdLift = 0
+  // Where the held piece's base was when picked up, and how fast it moves.
+  let holdBase = 0
+  let holdSpeed = 0
+  // How high it must rise to clear whatever is beneath it.
+  let holdClear = 0
+  const holdWas = new THREE.Vector3()
   let interacted = false
 
   function noteInteraction() {
@@ -500,6 +549,9 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     wasStuck = piece.lattice.isStuck
     holdHeight = pending.point.y
     holdLift = 0
+    holdBase = piece.lattice.bottom
+    holdSpeed = 0
+    holdWas.copy(piece.lattice.grabTarget)
     holdAt.x = x
     holdAt.y = y
     canvas.style.cursor = 'grabbing'
@@ -525,12 +577,25 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     heldPiece.lattice.grabTarget.copy(p)
   }
 
+  // A held piece moved gently rises over the pieces it passes, so it can be
+  // set down on top of them.
+  function clearBelow() {
+    holdClear = 0
+    if (!heldPiece || heldPiece.lattice.isStuck || holdSpeed >= CLIMB_SPEED) return
+    const mine = heldPiece.footprint()
+    for (const other of pieces) {
+      if (other === heldPiece || !overlapPush(mine, other.footprint())) continue
+      holdClear = Math.max(holdClear, other.lattice.top + 0.14 - holdBase)
+    }
+  }
+
   function startKnife(x: number, y: number) {
     endPress(0)
     mode = 'knife'
-    const p = knifePoint(x, y)
-    knifeLast = p
-    knifeInside = p ? overJelly(p) : false
+    knifeMade.clear()
+    knifeLast = { x, y }
+    knifeTouched = pick(x, y)
+    knifeInside = knifeTouched !== null
     // A stroke that starts on the jelly has no entry point, so the piece it
     // started on isn't cut unless the blade leaves and comes back in.
     knifeEntry = null
@@ -539,22 +604,31 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
 
   function knifeMove(x: number, y: number) {
     trailPoint(x, y)
-    const p = knifePoint(x, y)
-    if (!p) return
-    const inside = overJelly(p)
+    const hit = pick(x, y)
+    const inside = hit !== null
+    const here = { x, y }
+    if (hit) {
+      knifeTouched = hit
+      // The jelly gives a little under the blade before it parts.
+      hit.piece.lattice.kick(toBody(hit.point), new THREE.Vector3(0, -0.7, 0), 0.45)
+    }
     if (!knifeInside && inside) {
       // Coming in from outside: remember where the blade entered.
-      knifeEntry = knifeLast ? knifeLast.clone() : null
+      knifeEntry = knifeLast ? { ...knifeLast, time: performance.now() } : null
     } else if (knifeInside && !inside) {
       // Out the other side: cut along the line it travelled.
-      if (knifeEntry) cut(knifeEntry, p)
+      if (knifeEntry) {
+        const seconds = Math.max(0.016, (performance.now() - knifeEntry.time) / 1000)
+        const speed = Math.hypot(x - knifeEntry.x, y - knifeEntry.y) / seconds
+        if (cut(knifeEntry, here, THREE.MathUtils.clamp(speed / 1400, 0.7, 2.4))) knifeTouched = null
+      }
       knifeEntry = null
     } else if (!knifeInside && !inside && knifeLast) {
       // A fast flick can cross a whole piece between two pointer events.
-      cut(knifeLast, p)
+      if (cut(knifeLast, here, 2.4)) knifeTouched = null
     }
     knifeInside = inside
-    knifeLast = p
+    knifeLast = here
   }
 
   function onPointerDown(e: PointerEvent) {
@@ -677,7 +751,13 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       if (heldPiece?.lattice.isStuck) audio.boing(0.6)
       release()
     }
-    // A stroke that ends on the jelly cuts nothing more: only full crossings cut.
+    // A stroke that ends on the jelly, or can't cut it, still gets a wobble.
+    if (mode === 'knife' && knifeTouched && pieces.includes(knifeTouched.piece)) {
+      knifeTouched.piece.lattice.poke(toBody(knifeTouched.point), POKE * 0.5)
+      audio.squish(0.15)
+    }
+    knifeTouched = null
+    knifeMade.clear()
     knifeLast = null
     knifeEntry = null
     knifeInside = false
@@ -716,6 +796,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   const RESTITUTION = 0.35
   const MIN_HIT = 0.12
   function separate() {
+    stacks = []
     if (pieces.length < 2) return
     const drifts = pieces.map((p) => p.lattice.drift())
     for (let pass = 0; pass < 3; pass++) {
@@ -729,8 +810,23 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
           const dz = b.lattice.center.z - a.lattice.center.z
           const reach = a.radius + b.radius
           if (dx * dx + dz * dz > reach * reach) continue
+          // One above the other: they rest on each other (see stacking.ts)
+          // rather than being pushed apart sideways.
+          const shared = Math.min(a.lattice.top, b.lattice.top) - Math.max(a.lattice.bottom, b.lattice.bottom)
+          if (shared < -0.05) continue
           const push = overlapPush(shapes[i], shapes[j])
           if (!push) continue
+          const thin = Math.min(a.lattice.top - a.lattice.bottom, b.lattice.top - b.lattice.bottom)
+          // Whichever way out is shorter, up or sideways, is the way they met.
+          if (shared < Math.max(thin * 0.45, Math.min(push.length(), thin * 0.9))) {
+            if (pass === 0) {
+              const [upper, lower] = a.lattice.center.y > b.lattice.center.y ? [i, j] : [j, i]
+              stacks.push({ upper: pieces[upper], lower: pieces[lower] })
+            }
+            continue
+          }
+          // A held piece moved gently is on its way up and over.
+          if ((a.held || b.held) && holdSpeed < CLIMB_SPEED) continue
           moved = true
           const depth = push.length()
           const n = push.clone().divideScalar(depth || 1)
@@ -740,11 +836,11 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
           let deepB = shapes[j][0]
           for (const v of shapes[i]) if (v.dot(n) > deepA.dot(n)) deepA = v
           for (const v of shapes[j]) if (v.dot(n) < deepB.dot(n)) deepB = v
-          const contact = new THREE.Vector3((deepA.x + deepB.x) / 2, HEIGHT * 0.5, (deepA.y + deepB.y) / 2)
+          const contact = new THREE.Vector3((deepA.x + deepB.x) / 2, (Math.max(a.lattice.bottom, b.lattice.bottom) + Math.min(a.lattice.top, b.lattice.top)) / 2, (deepA.y + deepB.y) / 2)
 
-          // Inverse masses by area; a held piece doesn't give way.
-          const invA = a.held ? 0 : 1 / a.area
-          const invB = b.held ? 0 : 1 / b.area
+          // Inverse masses; a held piece doesn't give way.
+          const invA = a.held ? 0 : 1 / a.mass
+          const invB = b.held ? 0 : 1 / b.mass
           const invSum = invA + invB
           if (invSum === 0) continue
 
@@ -806,6 +902,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     const sub = Math.max(1, Math.ceil(frameDt / (1 / 240)))
     const dt = frameDt / sub
     followPointer()
+    clearBelow()
     for (let i = 0; i < sub; i++) update(dt)
     separate()
     for (const p of pieces) p.refresh()
@@ -844,7 +941,11 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       const stuck = heldPiece.lattice.isStuck
       if (wasStuck && !stuck) audio.pop()
       wasStuck = stuck
-      holdLift += (GRAB_LIFT * (stuck ? 0.5 : 1) - holdLift) * Math.min(1, dt * 10)
+      const at = heldPiece.lattice.grabTarget
+      const speed = Math.hypot(at.x - holdWas.x, at.z - holdWas.z) / dt
+      holdWas.copy(at)
+      holdSpeed += (speed - holdSpeed) * Math.min(1, dt * 8)
+      holdLift += (Math.max(GRAB_LIFT * (stuck ? 0.5 : 1), holdClear) - holdLift) * Math.min(1, dt * 12)
     }
 
     // Keep the pieces, however spread out, centred on the turntable (but
@@ -857,6 +958,11 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     }
 
     for (const piece of pieces) piece.lattice.step(dt)
+    for (const { upper, lower } of stacks) {
+      const hit = support(upper.lattice, lower.lattice, dt)
+      if (hit > 1.2) audio.plop(Math.min(1, hit / 5))
+    }
+    juice.update(dt)
   }
 
   function onVisibility() {
@@ -902,6 +1008,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       canvas.removeEventListener('wheel', onWheel)
       resizeObserver.disconnect()
       audio.dispose()
+      juice.dispose()
       for (const piece of pieces) piece.dispose()
       pieces = []
       material.dispose()

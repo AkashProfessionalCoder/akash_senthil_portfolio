@@ -1,5 +1,4 @@
 import * as THREE from 'three'
-import { HEIGHT } from './dimensions'
 
 // ---------------------------------------------------------------------------
 // Soft body
@@ -16,7 +15,7 @@ import { HEIGHT } from './dimensions'
 // stable at any frame rate.
 
 const CELL = 0.26
-const LAYERS = 2
+const LAYER = 0.46
 const GRAVITY = -14
 // Spring stiffness and damping between neighbouring particles (per unit mass).
 const SPRING_K = 620
@@ -94,13 +93,22 @@ export class SoftLattice {
   private pressed: { i: number; w: number; y: number }[] = []
   /** How deep the press is, as a fraction of the piece's height (0 to 1). */
   pressDepth = 0
+  private pressBase = 0
   // Base particles clinging to the table, and where they cling.
   private stuck: { i: number; x: number; z: number }[] = []
   private stuckAtStart = 0
+  // The particles on the piece's own top and bottom faces.
+  private readonly topFace: number[] = []
+  private readonly bottomFace: number[] = []
+  /** Furthest any point inside the piece is from a particle, seen from above. */
+  readonly spacing: number
+  /** Height of the highest and lowest particle. */
+  top = 0
+  bottom = 0
   private readonly cells: Uint32Array
   private readonly cellVolume: Float32Array
 
-  constructor(rest: Float32Array, place: (v: THREE.Vector3) => THREE.Vector3) {
+  constructor(rest: Float32Array, y0: number, y1: number, place: (v: THREE.Vector3) => THREE.Vector3) {
     const vertexCount = rest.length / 3
     let minX = Infinity
     let minZ = Infinity
@@ -119,11 +127,12 @@ export class SoftLattice {
     maxZ += eps
     const nx = Math.max(1, Math.round((maxX - minX) / CELL))
     const nz = Math.max(1, Math.round((maxZ - minZ) / CELL))
-    const ny = LAYERS
+    const ny = Math.max(1, Math.round((y1 - y0) / LAYER))
     const sx = (maxX - minX) / nx
     const sz = (maxZ - minZ) / nz
-    const sy = (HEIGHT + 2 * eps) / ny
-    const minY = -eps
+    const sy = (y1 - y0 + 2 * eps) / ny
+    this.spacing = Math.hypot(sx, sz) / 2
+    const minY = y0 - eps
 
     // Which cell each vertex falls in, and its position inside that cell.
     const cellOf = new Int32Array(vertexCount)
@@ -229,6 +238,11 @@ export class SoftLattice {
       cellAt += 8
     }
 
+    for (let n = 0; n < this.count; n++) {
+      if (restNodes[n * 3 + 1] > y1 - 1e-3) this.topFace.push(n)
+      if (restNodes[n * 3 + 1] < y0 + 1e-3) this.bottomFace.push(n)
+    }
+
     // Trilinear skinning weights.
     this.skinIndex = new Uint32Array(vertexCount * 8)
     this.skinWeight = new Float32Array(vertexCount * 8)
@@ -254,9 +268,13 @@ export class SoftLattice {
     let cx = 0
     let cy = 0
     let cz = 0
+    this.top = -Infinity
+    this.bottom = Infinity
     for (let n = 0; n < this.count; n++) {
       cx += p[n * 3]
       cy += p[n * 3 + 1]
+      this.top = Math.max(this.top, p[n * 3 + 1])
+      this.bottom = Math.min(this.bottom, p[n * 3 + 1])
       cz += p[n * 3 + 2]
     }
     cx /= this.count
@@ -315,6 +333,31 @@ export class SoftLattice {
       q = [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
     }
     this.rotation = q
+  }
+
+  /** How upright the piece stands: 1 as built, 0 on its side, -1 upside down. */
+  get upright() {
+    return quatCols(this.rotation)[1][1]
+  }
+
+  /** The particles making up whatever is facing up. */
+  surface() {
+    const up = this.upright
+    if (up > 0.8) return this.topFace
+    if (up < -0.8) return this.bottomFace
+    const out: number[] = []
+    for (let n = 0; n < this.count; n++) if (this.pos[n * 3 + 1] > this.top - 0.2) out.push(n)
+    return out
+  }
+
+  /** Turns a direction in the piece's current frame into rest space. */
+  turnToRest(v: THREE.Vector3) {
+    const R = quatCols(this.rotation)
+    return new THREE.Vector3(
+      R[0][0] * v.x + R[0][1] * v.y + R[0][2] * v.z,
+      R[1][0] * v.x + R[1][1] * v.y + R[1][2] * v.z,
+      R[2][0] * v.x + R[2][1] * v.y + R[2][2] * v.z,
+    )
   }
 
   /** Maps a point in this piece's current frame back to rest space. */
@@ -380,6 +423,7 @@ export class SoftLattice {
     this.pressed = []
     this.pressDepth = 0
     const p = this.pos
+    this.pressBase = this.bottom
     let extent = 0
     for (let n = 0; n < this.count; n++) {
       extent = Math.max(extent, Math.hypot(p[n * 3] - this.center.x, p[n * 3 + 2] - this.center.z))
@@ -537,7 +581,7 @@ export class SoftLattice {
     // A pressing finger only pushes: it never pulls the jelly back up.
     for (const pr of this.pressed) {
       const n = pr.i * 3 + 1
-      const over = p[n] - pr.y * (1 - this.pressDepth * pr.w)
+      const over = p[n] - this.pressBase - (pr.y - this.pressBase) * (1 - this.pressDepth * pr.w)
       if (over > 0) v[n] -= (PRESS_K * over + PRESS_C * v[n]) * pr.w * dt
     }
 
@@ -656,7 +700,6 @@ export class SoftLattice {
     }
   }
 
-  /** Largest particle speed, to know when the piece is at rest. */
   /** The average velocity across the table (x, z): how the piece is moving as a whole. */
   drift() {
     let x = 0
@@ -668,6 +711,16 @@ export class SoftLattice {
     return new THREE.Vector2(x / this.count, z / this.count)
   }
 
+  /** Fades out inner wobble, leaving the motion of the piece as a whole. */
+  calm(rate: number, dt: number) {
+    const v = this.vel
+    const mean = [0, 0, 0]
+    for (let n = 0; n < this.count * 3; n++) mean[n % 3] += v[n] / this.count
+    const keep = Math.exp(-rate * dt)
+    for (let n = 0; n < this.count * 3; n++) v[n] = mean[n % 3] + (v[n] - mean[n % 3]) * keep
+  }
+
+  /** Largest particle speed, to know when the piece is at rest. */
   motion() {
     let m = 0
     const v = this.vel

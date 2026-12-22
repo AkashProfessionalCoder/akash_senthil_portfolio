@@ -8,7 +8,7 @@ const DT = 1 / 240
 const SPOT = new THREE.Vector3(1.3, HEIGHT, 0)
 
 function wedge() {
-  const lattice = new JellyPiece(wedgeOutline(), new THREE.Material(), (v) => v).lattice
+  const lattice = new JellyPiece({ outline: wedgeOutline(), y0: 0, y1: HEIGHT }, new THREE.Material(), (v) => v).lattice
   run(lattice, 3)
   return lattice
 }
@@ -113,7 +113,7 @@ describe('soft lattice', () => {
       [1.6, 0.6],
       [1, 0.6],
     ].map(([x, y]) => new THREE.Vector2(x, y))
-    const l = new JellyPiece(small, new THREE.Material(), (v) => v).lattice
+    const l = new JellyPiece({ outline: small, y0: 0, y1: HEIGHT }, new THREE.Material(), (v) => v).lattice
     run(l, 2)
     l.press(new THREE.Vector3(1.55, HEIGHT, -0.05))
     run(l, 1.5, (t) => (l.pressDepth = 0.68 * (1 - Math.exp(-2 * t))))
@@ -136,7 +136,7 @@ describe('soft lattice', () => {
 
 describe('piece mesh', () => {
   it('has soft points throughout, not just around the rim', () => {
-    const l = new JellyPiece(wedgeOutline(), new THREE.Material(), (v) => v).lattice
+    const l = new JellyPiece({ outline: wedgeOutline(), y0: 0, y1: HEIGHT }, new THREE.Material(), (v) => v).lattice
     for (let x = 0.5; x < 2; x += 0.1) {
       let nearest = Infinity
       for (let n = 0; n < l.count; n++) nearest = Math.min(nearest, Math.hypot(l.pos[n * 3] - x, l.pos[n * 3 + 2]))

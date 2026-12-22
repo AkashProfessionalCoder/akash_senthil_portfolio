@@ -294,3 +294,71 @@ export function nearestOnConvex(poly: THREE.Vector2[], p: THREE.Vector2) {
   }
   return { distance: best, point }
 }
+
+/** The convex outline around a set of points. */
+export function convexHull(points: THREE.Vector2[]): Outline {
+  const pts = [...points].sort((a, b) => a.x - b.x || a.y - b.y)
+  const half = (list: THREE.Vector2[]) => {
+    const out: Outline = []
+    for (const p of list) {
+      while (out.length > 1) {
+        const a = out[out.length - 2]
+        const b = out[out.length - 1]
+        if ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) > 0) break
+        out.pop()
+      }
+      out.push(p)
+    }
+    out.pop()
+    return out
+  }
+  return [...half(pts), ...half(pts.reverse())]
+}
+
+/**
+ * Rounds a convex outline by shrinking it by `radius` and growing it back, so
+ * every corner gets the same radius however close together the corners are.
+ * Halves the radius until something is left after shrinking.
+ */
+export function roundEvenly(poly: Outline, radius: number): { outline: Outline; minRadius: number } {
+  const ccw = outlineArea(poly) < 0 ? [...poly].reverse() : poly
+  for (let r = radius; r > 1e-3; r /= 2) {
+    let core: Outline = ccw
+    for (let i = 0; i < ccw.length && core.length; i++) {
+      const p = ccw[i]
+      const q = ccw[(i + 1) % ccw.length]
+      const edge = q.clone().sub(p)
+      if (edge.length() < 1e-6) continue
+      edge.normalize()
+      // How far inside this edge, moved in by r, a point sits.
+      const inside = (v: THREE.Vector2) => edge.x * (v.y - p.y) - edge.y * (v.x - p.x) - r
+      const next: Outline = []
+      core.forEach((v, k) => {
+        const w = core[(k + 1) % core.length]
+        const a = inside(v)
+        const b = inside(w)
+        if (a >= 0) next.push(v)
+        if (a * b < 0) next.push(v.clone().lerp(w, a / (a - b)))
+      })
+      core = next
+    }
+    core = dedupe(core)
+    if (core.length < 3 || outlineArea(core) < 1e-4) continue
+    const out: Outline = []
+    core.forEach((v, k) => {
+      const before = core[(k - 1 + core.length) % core.length]
+      const after = core[(k + 1) % core.length]
+      const from = Math.atan2(before.x - v.x, v.y - before.y)
+      let turn = Math.atan2(v.x - after.x, after.y - v.y) - from
+      while (turn < 0) turn += Math.PI * 2
+      if (turn > Math.PI) turn = 0
+      const steps = Math.max(1, Math.ceil(turn / 0.2))
+      for (let s = 0; s <= steps; s++) {
+        const a = from + (turn * s) / steps
+        out.push(new THREE.Vector2(v.x + Math.cos(a) * r, v.y + Math.sin(a) * r))
+      }
+    })
+    return { outline: dedupe(out), minRadius: r }
+  }
+  return { outline: poly, minRadius: 0 }
+}

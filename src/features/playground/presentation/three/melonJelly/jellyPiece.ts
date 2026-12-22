@@ -1,14 +1,14 @@
 import * as THREE from 'three'
-import { HEIGHT } from './dimensions'
+import type { Block } from './cutting'
 import { slab } from './geometry'
-import { outlineArea, outlineCentroid, outlineRadius, type Outline } from './outline'
+import { convexHull, outlineArea, outlineCentroid, outlineRadius } from './outline'
 import { SoftLattice } from './softLattice'
 
-// A piece of jelly: its outline in shape space, the mesh built from it and
-// the lattice that simulates it.
+// A piece of jelly: the block it was cut to, the mesh built from it and the
+// lattice that simulates it.
 export class JellyPiece {
-  readonly outline: Outline
-  readonly area: number
+  readonly block: Block
+  readonly mass: number
   readonly radius: number
   readonly mesh: THREE.Mesh
   readonly lattice: SoftLattice
@@ -17,23 +17,22 @@ export class JellyPiece {
   private readonly positions: Float32Array
   private readonly skinnedAt: Float32Array
 
-  constructor(outline: Outline, material: THREE.Material, place: (v: THREE.Vector3) => THREE.Vector3) {
-    this.outline = outline
-    this.area = Math.abs(outlineArea(outline))
-    const centroid = outlineCentroid(outline)
-    this.radius = outlineRadius(outline, centroid)
-    const geometry = slab(outline)
+  constructor(block: Block, material: THREE.Material, place: (v: THREE.Vector3) => THREE.Vector3) {
+    const { outline, y0, y1 } = block
+    this.block = block
+    this.mass = Math.abs(outlineArea(outline)) * (y1 - y0)
+    this.radius = outlineRadius(outline, outlineCentroid(outline))
+    const geometry = slab(outline, y0, y1)
     const rest = (geometry.getAttribute('position') as THREE.BufferAttribute).array as Float32Array
     geometry.setAttribute('restPos', new THREE.BufferAttribute(rest.slice(), 3))
-    this.lattice = new SoftLattice(rest, place)
+    this.lattice = new SoftLattice(rest, y0, y1, place)
     this.positions = rest
     ;(geometry.getAttribute('position') as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage)
     this.mesh = new THREE.Mesh(geometry, material)
     this.mesh.castShadow = true
-    const L = this.lattice
     const every = Math.max(1, Math.ceil(outline.length / 24))
-    this.hull = outline.filter((_, i) => i % every === 0).map((q) => new THREE.Vector3(q.x, HEIGHT / 2, -q.y))
-    this.skinnedAt = new Float32Array(L.pos.length)
+    this.hull = outline.filter((_, i) => i % every === 0).map((q) => new THREE.Vector3(q.x, (y0 + y1) / 2, -q.y))
+    this.skinnedAt = new Float32Array(this.lattice.pos.length)
     this.refresh(true)
   }
 
@@ -41,12 +40,16 @@ export class JellyPiece {
     return this.lattice.grabbed.length > 0
   }
 
-  /** The piece's outline where it sits now, on the table (body XZ). */
+  /** The piece's outline where it sits now, seen from above (body XZ). */
   footprint() {
-    return this.hull.map((q) => {
+    const place = (q: THREE.Vector3) => {
       const w = this.lattice.fromRest(q)
       return new THREE.Vector2(w.x, w.z)
-    })
+    }
+    if (Math.abs(this.lattice.upright) > 0.97) return this.hull.map(place)
+    // Tipped over, its top and bottom rims no longer line up.
+    const { y0, y1 } = this.block
+    return convexHull([y0, y1].flatMap((y) => this.hull.map((q) => place(q.clone().setY(y)))))
   }
 
   /** Re-skins the mesh if the lattice has moved visibly since last time. */
