@@ -6,7 +6,7 @@ export const playgroundExperiments: PlaygroundExperiment[] = [
   {
     id: 'melon-jelly',
     title: 'Melon Jelly',
-    description: 'A glossy jelly watermelon slice you can grab anywhere, stretch, fling and cut into pieces with a swipe of the knife.',
+    description: 'A glossy jelly watermelon slice you can pick up, stretch, fling and cut into pieces with a swipe of the knife.',
     path: '/playground/melon-jelly',
     tags: ['three.js', 'Soft body', 'Shaders'],
   },

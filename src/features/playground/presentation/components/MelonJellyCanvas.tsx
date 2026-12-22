@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { Focus, ZoomIn, ZoomOut } from 'lucide-react'
 import { createMelonJellyScene, type MelonJellyScene } from '../three/melonJellyScene'
 
 interface MelonJellyCanvasProps {
@@ -68,5 +69,32 @@ export default function MelonJellyCanvas({ resetCount, onFirstInteraction, onPie
     )
   }
 
-  return <div ref={containerRef} className="absolute inset-0" />
+  const controls = [
+    { label: 'Zoom in', icon: ZoomIn, onClick: () => sceneRef.current?.zoomBy(1 / 1.25) },
+    { label: 'Zoom out', icon: ZoomOut, onClick: () => sceneRef.current?.zoomBy(1.25) },
+    { label: 'Reset view', icon: Focus, onClick: () => sceneRef.current?.resetView() },
+  ]
+
+  return (
+    <>
+      <div ref={containerRef} className="absolute inset-0" />
+      {/* Zoom and view buttons for mouse and trackpad users; on touch
+          screens a pinch does the same. */}
+      <div className="absolute right-4 top-1/2 -translate-y-1/2 sm:right-6 hidden pointer-fine:flex flex-col gap-2">
+        {controls.map(({ label, icon: Icon, onClick }) => (
+          <button
+            key={label}
+            type="button"
+            onClick={onClick}
+            aria-label={label}
+            title={label}
+            className="w-10 h-10 inline-flex items-center justify-center rounded-full backdrop-blur-md transition-colors cursor-pointer hover:bg-white"
+            style={{ background: 'rgba(255, 255, 255, 0.6)', border: '1px solid rgba(35, 33, 29, 0.08)', color: '#23211d' }}
+          >
+            <Icon size={17} />
+          </button>
+        ))}
+      </div>
+    </>
+  )
 }

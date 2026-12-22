@@ -17,6 +17,10 @@ import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js'
 export interface MelonJellyScene {
   /** Puts the wedge back together in one piece. */
   reset: () => void
+  /** Zooms the camera: below 1 moves closer, above 1 moves away. */
+  zoomBy: (factor: number) => void
+  /** Puts the camera back to its starting angle and distance. */
+  resetView: () => void
   dispose: () => void
 }
 
@@ -47,6 +51,16 @@ const MIN_PIECE_AREA = 0.04
 const CUT_SPEED = 0.4
 
 const BACKGROUND = '#f1f0ec'
+
+// Hold a piece this long (seconds) without moving to pick it up.
+const HOLD_TIME = 0.8
+// A press that moves further than this (CSS pixels) before then is a knife stroke.
+const HOLD_SLOP = 10
+// How far (scene units) a press may miss a piece and still pick it up, so
+// even tiny pieces are easy to grab.
+const PICK_SLACK = 0.35
+const MIN_ZOOM = 0.45
+const MAX_ZOOM = 2.2
 
 type Outline = THREE.Vector2[]
 
@@ -832,6 +846,18 @@ class SoftLattice {
     }
   }
 
+  /** Moves the whole piece along the table, with a little of that as velocity. */
+  shift(dx: number, dz: number, carry: number) {
+    for (let n = 0; n < this.count; n++) {
+      this.pos[n * 3] += dx
+      this.pos[n * 3 + 2] += dz
+      this.vel[n * 3] += dx * carry
+      this.vel[n * 3 + 2] += dz * carry
+    }
+    this.center.x += dx
+    this.center.z += dz
+  }
+
   /** Gives every particle the same extra velocity. */
   push(vx: number, vy: number, vz: number) {
     for (let n = 0; n < this.count; n++) {
@@ -951,10 +977,8 @@ class JellyPiece {
   readonly radius: number
   readonly mesh: THREE.Mesh
   readonly lattice: SoftLattice
-  // Particles that sit inside the piece's outline: the ones used for
-  // bumping into other pieces (the lattice's outer particles overhang the
-  // jelly, so neighbours would collide before they touch).
-  readonly colliders: number[] = []
+  // A coarse copy of the outline in rest space, for keeping pieces apart.
+  private readonly hull: THREE.Vector3[]
   private readonly positions: Float32Array
   private readonly skinnedAt: Float32Array
 
@@ -972,25 +996,22 @@ class JellyPiece {
     this.mesh = new THREE.Mesh(geometry, material)
     this.mesh.castShadow = true
     const L = this.lattice
-    let nearest = 0
-    let nearestD = Infinity
-    for (let n = 0; n < L.count; n++) {
-      const x = L.rel[n * 3] + L.restCenter.x
-      const z = L.rel[n * 3 + 2] + L.restCenter.z
-      if (insideConvex(outline, new THREE.Vector2(x, -z))) this.colliders.push(n)
-      const d = Math.hypot(x - centroid.x, z + centroid.y)
-      if (d < nearestD) {
-        nearestD = d
-        nearest = n
-      }
-    }
-    if (this.colliders.length === 0) this.colliders.push(nearest)
+    const every = Math.max(1, Math.ceil(outline.length / 24))
+    this.hull = outline.filter((_, i) => i % every === 0).map((q) => new THREE.Vector3(q.x, HEIGHT / 2, -q.y))
     this.skinnedAt = new Float32Array(L.pos.length)
     this.refresh(true)
   }
 
   get held() {
     return this.lattice.grabbed.length > 0
+  }
+
+  /** The piece's outline where it sits now, on the table (body XZ). */
+  footprint() {
+    return this.hull.map((q) => {
+      const w = this.lattice.fromRest(q)
+      return new THREE.Vector2(w.x, w.z)
+    })
   }
 
   /** Re-skins the mesh if the lattice has moved visibly since last time. */
@@ -1012,6 +1033,65 @@ class JellyPiece {
   dispose() {
     this.mesh.geometry.dispose()
   }
+}
+
+// Separating-axis test for two convex outlines. Returns the shortest push
+// that moves b off a, or null if they don't overlap.
+function overlapPush(a: THREE.Vector2[], b: THREE.Vector2[]) {
+  let best = Infinity
+  const axis = new THREE.Vector2()
+  for (const poly of [a, b]) {
+    for (let i = 0; i < poly.length; i++) {
+      const p = poly[i]
+      const q = poly[(i + 1) % poly.length]
+      const n = new THREE.Vector2(-(q.y - p.y), q.x - p.x)
+      const len = n.length()
+      if (len < 1e-6) continue
+      n.divideScalar(len)
+      let minA = Infinity
+      let maxA = -Infinity
+      let minB = Infinity
+      let maxB = -Infinity
+      for (const v of a) {
+        const d = v.dot(n)
+        minA = Math.min(minA, d)
+        maxA = Math.max(maxA, d)
+      }
+      for (const v of b) {
+        const d = v.dot(n)
+        minB = Math.min(minB, d)
+        maxB = Math.max(maxB, d)
+      }
+      const overlap = Math.min(maxA - minB, maxB - minA)
+      if (overlap <= 0) return null
+      if (overlap < best) {
+        best = overlap
+        axis.copy(n).multiplyScalar(maxA - minB < maxB - minA ? 1 : -1)
+      }
+    }
+  }
+  return axis.multiplyScalar(best)
+}
+
+// Distance from a point to a convex outline (0 inside), and the nearest
+// point on it.
+function nearestOnConvex(poly: THREE.Vector2[], p: THREE.Vector2) {
+  if (insideConvex(poly, p)) return { distance: 0, point: p.clone() }
+  let best = Infinity
+  const point = new THREE.Vector2()
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i]
+    const b = poly[(i + 1) % poly.length]
+    const ab = b.clone().sub(a)
+    const t = THREE.MathUtils.clamp(p.clone().sub(a).dot(ab) / Math.max(ab.lengthSq(), 1e-9), 0, 1)
+    const q = a.clone().addScaledVector(ab, t)
+    const d = q.distanceTo(p)
+    if (d < best) {
+      best = d
+      point.copy(q)
+    }
+  }
+  return { distance: best, point }
 }
 
 // ---------------------------------------------------------------------------
@@ -1137,6 +1217,8 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   let elevation = 0.62
   let targetElevation = elevation
   let camDist = 0
+  let zoom = 1
+  let targetZoom = 1
   let now = 0
   let lastInteraction = -10
 
@@ -1168,10 +1250,12 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     const byHeight = 6.2 * (halfW / 2)
     const byWidth = halfW / (Math.tan(vHalf) * camera.aspect) + 1.2
     const target = Math.max(byHeight, byWidth)
-    // Hold the zoom while a piece is held, so it stays under the finger.
+    // Hold the framing while a piece is held, so it stays under the finger.
     if (camDist === 0) camDist = target
     else if (!heldPiece) camDist += (target - camDist) * Math.min(1, frameDt * 2)
-    camera.position.set(0, Math.sin(elevation) * camDist + cameraTarget.y, Math.cos(elevation) * camDist)
+    zoom += (targetZoom - zoom) * Math.min(1, frameDt * 10)
+    const dist = camDist * zoom
+    camera.position.set(0, Math.sin(elevation) * dist + cameraTarget.y, Math.cos(elevation) * dist)
     camera.lookAt(cameraTarget)
   }
 
@@ -1221,14 +1305,14 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   }
 
   // ---- the knife
+  // Cuts every piece that the stroke from `from` to `to` crosses from one
+  // edge to the other. Both ends must lie outside a piece for it to be cut,
+  // so a short swipe that stops inside the jelly cuts nothing.
   function cut(from: THREE.Vector3, to: THREE.Vector3) {
-    // Lengthen the stroke a little at both ends so a swipe that stops just
-    // short of an edge still goes through.
     const dir = to.clone().sub(from).setY(0)
     if (dir.lengthSq() < 1e-4) return
-    dir.normalize()
-    const a = toBody(from.clone().addScaledVector(dir, -0.35))
-    const b = toBody(to.clone().addScaledVector(dir, 0.35))
+    const a = toBody(from)
+    const b = toBody(to)
 
     const next: JellyPiece[] = []
     const fresh: JellyPiece[] = []
@@ -1238,7 +1322,9 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       const total = next.length + (pieces.length - index)
       const sa = toShape(piece, a)
       const sb = toShape(piece, b)
-      const halves = total < MAX_PIECES && segmentTouches(piece.outline, sa, sb) ? splitConvex(piece.outline, sa, sb) : null
+      const crosses =
+        !insideConvex(piece.outline, sa) && !insideConvex(piece.outline, sb) && segmentTouches(piece.outline, sa, sb)
+      const halves = total < MAX_PIECES && crosses ? splitConvex(piece.outline, sa, sb) : null
       const ok = halves?.every((h) => Math.abs(outlineArea(h)) > MIN_PIECE_AREA && outlineWidth(h) > MIN_PIECE_WIDTH)
       if (!halves || !ok) {
         next.push(piece)
@@ -1275,11 +1361,34 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   // Knife trail points, in CSS pixels, with the time they were added.
   const trailPoints: { x: number; y: number; t: number }[] = []
 
-  function drawTrail() {
+  function drawOverlay() {
     if (!trailCtx) return
     const w = container.clientWidth
     const h = container.clientHeight
     trailCtx.clearRect(0, 0, w, h)
+
+    // While a press waits to become a grab, a ring fills around the finger.
+    if (mode === 'pending' && pending.piece) {
+      const elapsed = now - pending.time
+      if (elapsed > 0.12) {
+        const t = Math.min(1, (elapsed - 0.12) / (HOLD_TIME - 0.12))
+        const rect = canvas.getBoundingClientRect()
+        const x = pending.x - rect.left
+        const y = pending.y - rect.top
+        trailCtx.lineCap = 'round'
+        trailCtx.shadowBlur = 0
+        trailCtx.lineWidth = 4
+        trailCtx.strokeStyle = 'rgba(255, 255, 255, 0.55)'
+        trailCtx.beginPath()
+        trailCtx.arc(x, y, 26, 0, Math.PI * 2)
+        trailCtx.stroke()
+        trailCtx.strokeStyle = 'rgba(31, 58, 44, 0.9)'
+        trailCtx.beginPath()
+        trailCtx.arc(x, y, 26, -Math.PI / 2, -Math.PI / 2 + t * Math.PI * 2)
+        trailCtx.stroke()
+      }
+    }
+
     const life = 0.22
     while (trailPoints.length && now - trailPoints[0].t > life) trailPoints.shift()
     if (trailPoints.length < 2) return
@@ -1301,21 +1410,33 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
 
   // ---- pointer input
   //
-  // Press on the jelly: grab that spot and pull. Start anywhere else: draw
-  // the knife. Two fingers (or a right-button or Shift drag with a mouse)
-  // spin the plate and tilt the view. A quick tap on the jelly pokes it.
-  type Mode = 'none' | 'hold' | 'spin' | 'knife'
+  // Press and hold a piece (any size) without moving: after HOLD_TIME it
+  // lifts and follows the finger, stretching from the spot you grabbed.
+  // Press and move straight away: that's the knife, which cuts every piece
+  // the stroke crosses from edge to edge. Two fingers spin, tilt and pinch
+  // to zoom; with a mouse, a right-button or Shift drag spins and the wheel
+  // zooms. A quick tap on a piece pokes it.
+  type Mode = 'none' | 'pending' | 'hold' | 'spin' | 'knife'
   let mode: Mode = 'none'
   const pointers = new Map<number, { x: number; y: number }>()
   let primaryId = -1
-  let downX = 0
-  let downY = 0
-  let downTime = 0
   let lastMoveTime = 0
   let spinX = 0
   let spinY = 0
-  let knifeFrom: THREE.Vector3 | null = null
+  let pinch = 0
+  // The press waiting to become a grab or a stroke.
+  const pending: { x: number; y: number; time: number; piece: JellyPiece | null; point: THREE.Vector3 } = {
+    x: 0,
+    y: 0,
+    time: 0,
+    piece: null,
+    point: new THREE.Vector3(),
+  }
+  // Knife state: where the blade last was, whether it is over the jelly,
+  // and where it came in (only set when it entered from outside).
   let knifeLast: THREE.Vector3 | null = null
+  let knifeInside = false
+  let knifeEntry: THREE.Vector3 | null = null
   let heldPiece: JellyPiece | null = null
   // The grab follows the pointer on a level plane at the height it was
   // grabbed, lifted a little while held.
@@ -1337,101 +1458,174 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     trailPoints.push({ x: x - rect.left, y: y - rect.top, t: now })
   }
 
+  /**
+   * The piece under the pointer, and where on it (world space). If the ray
+   * misses every piece, the nearest piece within PICK_SLACK of the pointer
+   * still counts, so small pieces don't need a pixel-perfect press.
+   */
+  function pickPiece(clientX: number, clientY: number) {
+    const hit = pick(clientX, clientY)
+    if (hit) return hit
+    const p = knifePoint(clientX, clientY)
+    if (!p) return null
+    const b = toBody(p)
+    const at = new THREE.Vector2(b.x, b.z)
+    let best: { piece: JellyPiece; point: THREE.Vector3 } | null = null
+    let bestD = PICK_SLACK
+    for (const piece of pieces) {
+      const near = nearestOnConvex(piece.footprint(), at)
+      if (near.distance < bestD) {
+        bestD = near.distance
+        const local = new THREE.Vector3(near.point.x, HEIGHT * 0.7, near.point.y)
+        body.updateMatrixWorld()
+        best = { piece, point: body.localToWorld(local) }
+      }
+    }
+    return best
+  }
+
   function release() {
     heldPiece?.lattice.release()
     heldPiece = null
   }
 
+  function pointerCentre() {
+    const pts = [...pointers.values()]
+    return {
+      x: pts.reduce((sum, p) => sum + p.x, 0) / pts.length,
+      y: pts.reduce((sum, p) => sum + p.y, 0) / pts.length,
+    }
+  }
+
+  function pointerSpread() {
+    const pts = [...pointers.values()]
+    return pts.length < 2 ? 0 : Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+  }
+
   function startSpin() {
     release()
-    knifeFrom = null
     knifeLast = null
+    knifeEntry = null
     mode = 'spin'
     velY = 0
-    const pts = [...pointers.values()]
-    spinX = pts.reduce((sum, p) => sum + p.x, 0) / pts.length
-    spinY = pts.reduce((sum, p) => sum + p.y, 0) / pts.length
+    const c = pointerCentre()
+    spinX = c.x
+    spinY = c.y
+    pinch = pointerSpread()
     lastMoveTime = performance.now()
   }
 
+  function startHold() {
+    const piece = pending.piece
+    if (!piece) return
+    mode = 'hold'
+    heldPiece = piece
+    const p = toBody(pending.point)
+    piece.lattice.grab(p)
+    holdPoint.copy(p)
+    holdLift = 0
+    holdPlane.set(new THREE.Vector3(0, 1, 0), -pending.point.y)
+    canvas.style.cursor = 'grabbing'
+    // A little squeeze to show it's been picked up.
+    piece.lattice.kick(p, new THREE.Vector3(0, -1.2, 0), 0.7)
+  }
+
+  function startKnife(x: number, y: number) {
+    mode = 'knife'
+    const p = knifePoint(x, y)
+    knifeLast = p
+    knifeInside = p ? overJelly(p) : false
+    // A stroke that starts on the jelly has no entry point, so the piece it
+    // started on isn't cut unless the blade leaves and comes back in.
+    knifeEntry = null
+    trailPoint(x, y)
+  }
+
+  function knifeMove(x: number, y: number) {
+    trailPoint(x, y)
+    const p = knifePoint(x, y)
+    if (!p) return
+    const inside = overJelly(p)
+    if (!knifeInside && inside) {
+      // Coming in from outside: remember where the blade entered.
+      knifeEntry = knifeLast ? knifeLast.clone() : null
+    } else if (knifeInside && !inside) {
+      // Out the other side: cut along the line it travelled.
+      if (knifeEntry) cut(knifeEntry, p)
+      knifeEntry = null
+    } else if (!knifeInside && !inside && knifeLast) {
+      // A fast flick can cross a whole piece between two pointer events.
+      cut(knifeLast, p)
+    }
+    knifeInside = inside
+    knifeLast = p
+  }
+
   function onPointerDown(e: PointerEvent) {
+    // A fresh first finger: forget any pointer whose "up" never arrived
+    // (some browsers drop it), which would otherwise look like a second
+    // finger and turn every later press into a spin.
+    if (e.isPrimary) pointers.clear()
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
-    canvas.setPointerCapture(e.pointerId)
+    try {
+      canvas.setPointerCapture(e.pointerId)
+    } catch {
+      // Capture can fail if the pointer is already gone; carry on without it.
+    }
     noteInteraction()
     if (pointers.size >= 2) {
       startSpin()
       return
     }
     primaryId = e.pointerId
-    downX = e.clientX
-    downY = e.clientY
-    downTime = lastMoveTime = performance.now()
+    lastMoveTime = performance.now()
     if (e.button === 2 || e.shiftKey) {
       startSpin()
       return
     }
-    const hit = pick(e.clientX, e.clientY)
-    if (hit) {
-      mode = 'hold'
-      heldPiece = hit.piece
-      const p = toBody(hit.point)
-      heldPiece.lattice.grab(p)
-      holdPoint.copy(p)
-      holdLift = 0
-      // A level plane through the grab point, in world space.
-      holdPlane.set(new THREE.Vector3(0, 1, 0), -hit.point.y)
-      canvas.style.cursor = 'grabbing'
-    } else {
-      mode = 'knife'
-      knifeLast = knifePoint(e.clientX, e.clientY)
-      knifeFrom = null
-      trailPoint(e.clientX, e.clientY)
-    }
-  }
-
-  function knifeMove(e: PointerEvent) {
-    trailPoint(e.clientX, e.clientY)
-    const p = knifePoint(e.clientX, e.clientY)
-    if (!p) return
-    const prev = knifeLast ?? p
-    if (overJelly(p)) {
-      // Entered (or still inside): remember where the blade came in.
-      if (!knifeFrom) knifeFrom = prev.clone()
-    } else {
-      // Out the other side, or flicked clean across between two events.
-      cut(knifeFrom ?? prev, p)
-      knifeFrom = null
-    }
-    knifeLast = p
+    const hit = pickPiece(e.clientX, e.clientY)
+    mode = 'pending'
+    pending.x = e.clientX
+    pending.y = e.clientY
+    pending.time = now
+    pending.piece = hit ? hit.piece : null
+    if (hit) pending.point.copy(hit.point)
   }
 
   function onPointerMove(e: PointerEvent) {
     if (!pointers.has(e.pointerId)) {
       // Hovering with a mouse: a hand over the jelly, the knife elsewhere.
-      if (pointers.size === 0 && e.pointerType === 'mouse') canvas.style.cursor = pick(e.clientX, e.clientY) ? 'grab' : 'crosshair'
+      if (pointers.size === 0 && e.pointerType === 'mouse') canvas.style.cursor = pickPiece(e.clientX, e.clientY) ? 'grab' : 'crosshair'
       return
     }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
     lastInteraction = now
 
     if (mode === 'spin') {
-      const pts = [...pointers.values()]
-      const x = pts.reduce((sum, p) => sum + p.x, 0) / pts.length
-      const y = pts.reduce((sum, p) => sum + p.y, 0) / pts.length
+      const c = pointerCentre()
       const t = performance.now()
       const dt = Math.max(1, t - lastMoveTime) / 1000
-      const turn = (x - spinX) * 0.0085
+      const turn = (c.x - spinX) * 0.0085
       rotY += turn
       velY = THREE.MathUtils.lerp(velY, turn / dt, 0.5)
-      targetElevation = THREE.MathUtils.clamp(targetElevation + (y - spinY) * 0.004, 0.12, 1.1)
-      spinX = x
-      spinY = y
+      targetElevation = THREE.MathUtils.clamp(targetElevation + (c.y - spinY) * 0.004, 0.12, 1.1)
+      // Pinch: fingers apart zooms in, together zooms out.
+      const spread = pointerSpread()
+      if (pinch > 0 && spread > 0) zoomBy(pinch / spread)
+      pinch = spread
+      spinX = c.x
+      spinY = c.y
       lastMoveTime = t
       return
     }
     if (e.pointerId !== primaryId) return
-    if (mode === 'knife') {
-      knifeMove(e)
+    if (mode === 'pending') {
+      if (Math.hypot(e.clientX - pending.x, e.clientY - pending.y) > HOLD_SLOP) {
+        startKnife(pending.x, pending.y)
+        knifeMove(e.clientX, e.clientY)
+      }
+    } else if (mode === 'knife') {
+      knifeMove(e.clientX, e.clientY)
     } else if (mode === 'hold' && heldPiece) {
       setRay(e.clientX, e.clientY)
       const w = raycaster.ray.intersectPlane(holdPlane, new THREE.Vector3())
@@ -1460,102 +1654,86 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
         if (performance.now() - lastMoveTime > 90) velY = 0
         mode = 'none'
       } else {
-        // One finger lifted: carry on spinning with the rest.
+        // One finger lifted: carry on with the rest.
         startSpin()
       }
       return
     }
     if (e.pointerId !== primaryId) return
     primaryId = -1
-    const moved = Math.hypot(e.clientX - downX, e.clientY - downY)
-    const quick = performance.now() - downTime < 280
 
-    if (mode === 'knife') {
-      // A stroke that ends inside the jelly still cuts along its line.
-      const p = knifePoint(e.clientX, e.clientY)
-      if (knifeFrom && p && moved > 20) cut(knifeFrom, p)
-      knifeFrom = null
-      knifeLast = null
+    if (mode === 'pending' && pending.piece) {
+      // A tap: press the spot down and let it bounce.
+      pending.piece.lattice.kick(toBody(pending.point), new THREE.Vector3(0, -2.6, 0), 0.9)
     } else if (mode === 'hold') {
-      const piece = heldPiece
       release()
-      if (piece && moved < 8 && quick) {
-        // A tap: press the spot down and let it bounce.
-        piece.lattice.kick(holdPoint, new THREE.Vector3(0, -2.6, 0), 0.9)
-      }
     }
+    // A stroke that ends on the jelly cuts nothing more: only full crossings cut.
+    knifeLast = null
+    knifeEntry = null
+    knifeInside = false
     mode = 'none'
-    canvas.style.cursor = e.pointerType === 'mouse' && pick(e.clientX, e.clientY) ? 'grab' : 'crosshair'
+    canvas.style.cursor = e.pointerType === 'mouse' && pickPiece(e.clientX, e.clientY) ? 'grab' : 'crosshair'
   }
 
   function onContextMenu(e: Event) {
     e.preventDefault()
   }
 
+  function onWheel(e: WheelEvent) {
+    e.preventDefault()
+    zoomBy(Math.exp(e.deltaY * 0.0012))
+  }
+
+  function zoomBy(factor: number) {
+    targetZoom = THREE.MathUtils.clamp(targetZoom * factor, MIN_ZOOM, MAX_ZOOM)
+  }
+
   canvas.addEventListener('pointerdown', onPointerDown)
   canvas.addEventListener('pointermove', onPointerMove)
   canvas.addEventListener('pointerup', onPointerUp)
   canvas.addEventListener('pointercancel', onPointerUp)
+  canvas.addEventListener('lostpointercapture', onPointerUp)
   canvas.addEventListener('contextmenu', onContextMenu)
+  canvas.addEventListener('wheel', onWheel, { passive: false })
 
-  // Pieces push each other apart where their particles get too close, so a
-  // dragged piece shoves the others instead of passing through them.
-  const BUMP = 0.16
-  function bump() {
+  // Keeps pieces from passing into each other. Each piece's outline, where
+  // it sits now, is tested against the others; where two overlap, the
+  // shortest push that separates them is applied, all of it to the piece
+  // that isn't being held, or half to each. The push carries a little
+  // velocity, so a shoved piece slides and wobbles.
+  function separate() {
     if (pieces.length < 2) return
-    const cells = new Map<string, { piece: number; i: number }[]>()
-    const key = (x: number, y: number, z: number) => `${Math.floor(x / BUMP)},${Math.floor(y / BUMP)},${Math.floor(z / BUMP)}`
-    pieces.forEach((piece, pi) => {
-      const p = piece.lattice.pos
-      for (const i of piece.colliders) {
-        const k = key(p[i * 3], p[i * 3 + 1], p[i * 3 + 2])
-        let list = cells.get(k)
-        if (!list) cells.set(k, (list = []))
-        list.push({ piece: pi, i })
+    for (let pass = 0; pass < 3; pass++) {
+      const shapes = pieces.map((p) => p.footprint())
+      let moved = false
+      for (let i = 0; i < pieces.length; i++) {
+        for (let j = i + 1; j < pieces.length; j++) {
+          const a = pieces[i]
+          const b = pieces[j]
+          const dx = b.lattice.center.x - a.lattice.center.x
+          const dz = b.lattice.center.z - a.lattice.center.z
+          const reach = a.radius + b.radius
+          if (dx * dx + dz * dz > reach * reach) continue
+          const push = overlapPush(shapes[i], shapes[j])
+          if (!push) continue
+          // A hair extra so they end up just touching, not overlapping.
+          push.multiplyScalar(1.02)
+          const shareA = a.held ? 0 : b.held ? 1 : 0.5
+          const shareB = 1 - shareA
+          if (shareA > 0) {
+            a.lattice.shift(-push.x * shareA, -push.y * shareA, 6)
+            for (const v of shapes[i]) v.addScaledVector(push, -shareA)
+          }
+          if (shareB > 0) {
+            b.lattice.shift(push.x * shareB, push.y * shareB, 6)
+            for (const v of shapes[j]) v.addScaledVector(push, shareB)
+          }
+          moved = true
+        }
       }
-    })
-    pieces.forEach((piece, pi) => {
-      const p = piece.lattice.pos
-      const pv = piece.lattice.vel
-      for (const i of piece.colliders) {
-        const x = p[i * 3]
-        const y = p[i * 3 + 1]
-        const z = p[i * 3 + 2]
-        const cx = Math.floor(x / BUMP)
-        const cy = Math.floor(y / BUMP)
-        const cz = Math.floor(z / BUMP)
-        for (let dx = -1; dx <= 1; dx++)
-          for (let dy = -1; dy <= 1; dy++)
-            for (let dz = -1; dz <= 1; dz++) {
-              const list = cells.get(`${cx + dx},${cy + dy},${cz + dz}`)
-              if (!list) continue
-              for (const other of list) {
-                if (other.piece <= pi) continue
-                const q = pieces[other.piece].lattice.pos
-                const qv = pieces[other.piece].lattice.vel
-                const j = other.i * 3
-                const ex = q[j] - x
-                const ey = q[j + 1] - y
-                const ez = q[j + 2] - z
-                const d = Math.sqrt(ex * ex + ey * ey + ez * ez)
-                if (d >= BUMP || d < 1e-6) continue
-                // Separate them and push their velocities apart a little.
-                const k = ((BUMP - d) / d) * 0.5
-                p[i * 3] -= ex * k
-                p[i * 3 + 1] -= ey * k
-                p[i * 3 + 2] -= ez * k
-                q[j] += ex * k
-                q[j + 1] += ey * k
-                q[j + 2] += ez * k
-                const kv = k * 30
-                pv[i * 3] -= ex * kv
-                pv[i * 3 + 2] -= ez * kv
-                qv[j] += ex * kv
-                qv[j + 2] += ez * kv
-              }
-            }
-      }
-    })
+      if (!moved) break
+    }
   }
 
   // ---- loop
@@ -1573,15 +1751,21 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     const sub = Math.max(1, Math.ceil(frameDt / (1 / 240)))
     const dt = frameDt / sub
     for (let i = 0; i < sub; i++) update(dt)
-    bump()
+    separate()
     for (const p of pieces) p.refresh()
     placeCamera(frameDt)
     renderer.render(scene, camera)
-    drawTrail()
+    drawOverlay()
   }
 
   function update(dt: number) {
     now += dt
+
+    // A press held still on a piece long enough picks it up.
+    if (mode === 'pending' && pending.piece && now - pending.time >= HOLD_TIME) {
+      if (pieces.includes(pending.piece)) startHold()
+      else mode = 'none'
+    }
 
     // Spin: inertia after a flick, and a slow idle turn when left alone.
     if (mode !== 'spin') {
@@ -1632,6 +1816,13 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       mode = 'none'
       buildWhole(true)
     },
+    zoomBy,
+    resetView() {
+      rotY = -2.6
+      velY = 0
+      targetElevation = 0.62
+      targetZoom = 1
+    },
     dispose() {
       running = false
       cancelAnimationFrame(frame)
@@ -1640,7 +1831,9 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       canvas.removeEventListener('pointermove', onPointerMove)
       canvas.removeEventListener('pointerup', onPointerUp)
       canvas.removeEventListener('pointercancel', onPointerUp)
+      canvas.removeEventListener('lostpointercapture', onPointerUp)
       canvas.removeEventListener('contextmenu', onContextMenu)
+      canvas.removeEventListener('wheel', onWheel)
       resizeObserver.disconnect()
       for (const piece of pieces) piece.dispose()
       pieces = []
