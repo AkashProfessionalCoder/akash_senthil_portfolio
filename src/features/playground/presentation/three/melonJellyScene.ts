@@ -53,7 +53,7 @@ const CUT_SPEED = 0.4
 const BACKGROUND = '#f1f0ec'
 
 // Hold a piece this long (seconds) without moving to pick it up.
-const HOLD_TIME = 0.8
+const HOLD_TIME = 0.2
 // A press that moves further than this (CSS pixels) before then is a knife stroke.
 const HOLD_SLOP = 10
 // How far (scene units) a press may miss a piece and still pick it up, so
@@ -388,10 +388,11 @@ float jNoise(vec2 p) {
 }
 
 // Seeds: teardrops scattered through the flesh on a jittered 3D grid,
-// pointing towards the apex. A surface shows a seed wherever it passes
-// through one, so cut faces reveal the seeds inside.
+// pointing towards the apex, right up to the top and bottom faces. A
+// surface shows a seed wherever it passes through one, so every face,
+// including fresh cuts, is dotted with them.
 float seeds(vec3 p) {
-  const float cell = 0.34;
+  const float cell = 0.21;
   vec3 base = floor(p / cell);
   float best = 0.0;
   for (int i = -1; i <= 1; i++)
@@ -399,10 +400,10 @@ float seeds(vec3 p) {
   for (int k = -1; k <= 1; k++) {
     vec3 c = base + vec3(float(i), float(j), float(k));
     vec3 h = jHash3(c);
-    if (h.x > 0.42) continue;
+    if (h.x > 0.6) continue;
     vec3 centre = (c + 0.2 + 0.6 * jHash3(c + 7.31)) * cell;
     float rc = length(centre.xz) / ${RADIUS.toFixed(4)};
-    if (rc < 0.3 || rc > 0.7 || centre.y < 0.16 || centre.y > ${(HEIGHT - 0.16).toFixed(4)}) continue;
+    if (rc < 0.2 || rc > 0.74 || centre.y < 0.03 || centre.y > ${(HEIGHT - 0.03).toFixed(4)}) continue;
     vec2 radial = normalize(centre.xz);
     vec2 tangent = vec2(-radial.y, radial.x);
     vec3 d = p - centre;
@@ -410,7 +411,28 @@ float seeds(vec3 p) {
     float b = dot(d.xz, tangent);
     // A teardrop: wider towards the rind, pointed towards the apex.
     float width = 0.036 * (1.0 + 0.45 * clamp(a / 0.07, -1.0, 1.0));
-    float e = (a * a) / (0.07 * 0.07) + (b * b) / (width * width) + (d.y * d.y) / (0.045 * 0.045);
+    float e = (a * a) / (0.07 * 0.07) + (b * b) / (width * width) + (d.y * d.y) / (0.055 * 0.055);
+    best = max(best, 1.0 - smoothstep(0.75, 1.0, e));
+  }
+  // A second layer sits just under the top face, so the big face you look
+  // at is speckled too, like a fresh slice.
+  const float cell2 = 0.24;
+  vec2 base2 = floor(p.xz / cell2);
+  for (int i = -1; i <= 1; i++)
+  for (int k = -1; k <= 1; k++) {
+    vec2 c = base2 + vec2(float(i), float(k));
+    vec3 h = jHash3(vec3(c.x, 41.0, c.y));
+    if (h.x > 0.62) continue;
+    vec3 centre = vec3((c.x + 0.2 + 0.6 * h.y) * cell2, ${(HEIGHT - 0.035).toFixed(4)}, (c.y + 0.2 + 0.6 * h.z) * cell2);
+    float rc = length(centre.xz) / ${RADIUS.toFixed(4)};
+    if (rc < 0.22 || rc > 0.74) continue;
+    vec2 radial = normalize(centre.xz);
+    vec2 tangent = vec2(-radial.y, radial.x);
+    vec3 d = p - centre;
+    float a = dot(d.xz, radial);
+    float b = dot(d.xz, tangent);
+    float width = 0.036 * (1.0 + 0.45 * clamp(a / 0.07, -1.0, 1.0));
+    float e = (a * a) / (0.07 * 0.07) + (b * b) / (width * width) + (d.y * d.y) / (0.055 * 0.055);
     best = max(best, 1.0 - smoothstep(0.75, 1.0, e));
   }
   return best;
@@ -439,7 +461,7 @@ vec3 jellyColor(vec3 p) {
   vec3 rind = mix(uRind * 0.85, skin, tSkin);
   c = mix(c, rind, tRind);
 
-  seedMask = r < 0.74 ? seeds(p) : 0.0;
+  seedMask = r < 0.78 ? seeds(p) : 0.0;
   c = mix(c, uSeed, seedMask);
 
   rindMask = max(tLime * 0.6, tRind);
@@ -491,7 +513,7 @@ function createJellyMaterial() {
         ),
       )
   }
-  material.customProgramCacheKey = () => 'melon-jelly-soft-v2'
+  material.customProgramCacheKey = () => 'melon-jelly-soft-v3'
   return material
 }
 
@@ -961,6 +983,17 @@ class SoftLattice {
   }
 
   /** Largest particle speed, to know when the piece is at rest. */
+  /** The average velocity across the table (x, z): how the piece is moving as a whole. */
+  drift() {
+    let x = 0
+    let z = 0
+    for (let n = 0; n < this.count; n++) {
+      x += this.vel[n * 3]
+      z += this.vel[n * 3 + 2]
+    }
+    return new THREE.Vector2(x / this.count, z / this.count)
+  }
+
   motion() {
     let m = 0
     const v = this.vel
@@ -1367,25 +1400,27 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     const h = container.clientHeight
     trailCtx.clearRect(0, 0, w, h)
 
-    // While a press waits to become a grab, a ring fills around the finger.
-    if (mode === 'pending' && pending.piece) {
-      const elapsed = now - pending.time
-      if (elapsed > 0.12) {
-        const t = Math.min(1, (elapsed - 0.12) / (HOLD_TIME - 0.12))
-        const rect = canvas.getBoundingClientRect()
-        const x = pending.x - rect.left
-        const y = pending.y - rect.top
-        trailCtx.lineCap = 'round'
-        trailCtx.shadowBlur = 0
-        trailCtx.lineWidth = 4
-        trailCtx.strokeStyle = 'rgba(255, 255, 255, 0.55)'
-        trailCtx.beginPath()
-        trailCtx.arc(x, y, 26, 0, Math.PI * 2)
-        trailCtx.stroke()
-        trailCtx.strokeStyle = 'rgba(31, 58, 44, 0.9)'
-        trailCtx.beginPath()
-        trailCtx.arc(x, y, 26, -Math.PI / 2, -Math.PI / 2 + t * Math.PI * 2)
-        trailCtx.stroke()
+    // While a piece is held, a grab handle sits on the spot being pulled.
+    if (heldPiece) {
+      body.updateMatrixWorld()
+      const at = body.localToWorld(heldPiece.lattice.grabTarget.clone()).project(camera)
+      const x = ((at.x + 1) / 2) * w
+      const y = ((1 - at.y) / 2) * h
+      trailCtx.shadowColor = 'rgba(40, 30, 20, 0.25)'
+      trailCtx.shadowBlur = 10
+      trailCtx.fillStyle = 'rgba(255, 255, 255, 0.92)'
+      trailCtx.beginPath()
+      trailCtx.arc(x, y, 15, 0, Math.PI * 2)
+      trailCtx.fill()
+      trailCtx.shadowBlur = 0
+      // Six grip dots, like a drag handle.
+      trailCtx.fillStyle = 'rgba(31, 58, 44, 0.85)'
+      for (const gx of [-3.5, 3.5]) {
+        for (const gy of [-5, 0, 5]) {
+          trailCtx.beginPath()
+          trailCtx.arc(x + gx, y + gy, 1.7, 0, Math.PI * 2)
+          trailCtx.fill()
+        }
       }
     }
 
@@ -1411,7 +1446,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   // ---- pointer input
   //
   // Press and hold a piece (any size) without moving: after HOLD_TIME it
-  // lifts and follows the finger, stretching from the spot you grabbed.
+  // lifts, a grab handle appears, and it follows the finger, stretching from the spot you grabbed.
   // Press and move straight away: that's the knife, which cuts every piece
   // the stroke crosses from edge to edge. Two fingers spin, tilt and pinch
   // to zoom; with a mouse, a right-button or Shift drag spins and the wheel
@@ -1697,13 +1732,17 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   canvas.addEventListener('contextmenu', onContextMenu)
   canvas.addEventListener('wheel', onWheel, { passive: false })
 
-  // Keeps pieces from passing into each other. Each piece's outline, where
-  // it sits now, is tested against the others; where two overlap, the
-  // shortest push that separates them is applied, all of it to the piece
-  // that isn't being held, or half to each. The push carries a little
-  // velocity, so a shoved piece slides and wobbles.
+  // Pieces collide like solid jelly. Where two outlines overlap they are
+  // pushed apart (all of it on the piece that isn't held), and if they were
+  // moving into each other they bounce: each takes a share of the other's
+  // momentum by size, and the hit dents both pieces where they touched, so
+  // they squash and wobble on impact. A held piece hits as if it were very
+  // heavy, so a swing sends the other piece flying.
+  const RESTITUTION = 0.35
+  const MIN_HIT = 0.12
   function separate() {
     if (pieces.length < 2) return
+    const drifts = pieces.map((p) => p.lattice.drift())
     for (let pass = 0; pass < 3; pass++) {
       const shapes = pieces.map((p) => p.footprint())
       let moved = false
@@ -1717,19 +1756,59 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
           if (dx * dx + dz * dz > reach * reach) continue
           const push = overlapPush(shapes[i], shapes[j])
           if (!push) continue
-          // A hair extra so they end up just touching, not overlapping.
-          push.multiplyScalar(1.02)
-          const shareA = a.held ? 0 : b.held ? 1 : 0.5
-          const shareB = 1 - shareA
+          moved = true
+          const depth = push.length()
+          const n = push.clone().divideScalar(depth || 1)
+
+          // Where they touch: midway between the deepest points of each.
+          let deepA = shapes[i][0]
+          let deepB = shapes[j][0]
+          for (const v of shapes[i]) if (v.dot(n) > deepA.dot(n)) deepA = v
+          for (const v of shapes[j]) if (v.dot(n) < deepB.dot(n)) deepB = v
+          const contact = new THREE.Vector3((deepA.x + deepB.x) / 2, HEIGHT * 0.5, (deepA.y + deepB.y) / 2)
+
+          // Inverse masses by area; a held piece doesn't give way.
+          const invA = a.held ? 0 : 1 / a.area
+          const invB = b.held ? 0 : 1 / b.area
+          const invSum = invA + invB
+          if (invSum === 0) continue
+
+          // Bounce, only on the first pass and only if closing in.
+          if (pass === 0) {
+            const closing = drifts[j].clone().sub(drifts[i]).dot(n)
+            if (closing < -MIN_HIT) {
+              const impulse = (-(1 + RESTITUTION) * closing) / invSum
+              const va = n.clone().multiplyScalar(-impulse * invA)
+              const vb = n.clone().multiplyScalar(impulse * invB)
+              if (invA > 0) {
+                a.lattice.push(va.x, 0, va.y)
+                drifts[i].add(va)
+              }
+              if (invB > 0) {
+                b.lattice.push(vb.x, 0, vb.y)
+                drifts[j].add(vb)
+              }
+              // The dent: the near side of each piece is knocked inwards,
+              // harder for a harder hit, then springs back and wobbles.
+              const dent = Math.min(-closing, 6) * 0.55
+              const radius = 0.55
+              a.lattice.kick(contact, new THREE.Vector3(-n.x * dent, -0.15 * dent, -n.y * dent), radius)
+              b.lattice.kick(contact, new THREE.Vector3(n.x * dent, -0.15 * dent, n.y * dent), radius)
+            }
+          }
+
+          // Positional fix so they end up just touching.
+          const shareA = invA / invSum
+          const shareB = invB / invSum
+          const fix = push.multiplyScalar(1.02)
           if (shareA > 0) {
-            a.lattice.shift(-push.x * shareA, -push.y * shareA, 6)
-            for (const v of shapes[i]) v.addScaledVector(push, -shareA)
+            a.lattice.shift(-fix.x * shareA, -fix.y * shareA, 1)
+            for (const v of shapes[i]) v.addScaledVector(fix, -shareA)
           }
           if (shareB > 0) {
-            b.lattice.shift(push.x * shareB, push.y * shareB, 6)
-            for (const v of shapes[j]) v.addScaledVector(push, shareB)
+            b.lattice.shift(fix.x * shareB, fix.y * shareB, 1)
+            for (const v of shapes[j]) v.addScaledVector(fix, shareB)
           }
-          moved = true
         }
       }
       if (!moved) break

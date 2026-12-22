@@ -78,9 +78,8 @@ export default function MelonJellyCanvas({ resetCount, onFirstInteraction, onPie
   return (
     <>
       <div ref={containerRef} className="absolute inset-0" />
-      {/* Zoom and view buttons for mouse and trackpad users; on touch
-          screens a pinch does the same. */}
-      <div className="absolute right-4 top-1/2 -translate-y-1/2 sm:right-6 hidden pointer-fine:flex flex-col gap-2">
+      {/* Zoom and view buttons, beside pinch and the mouse wheel. */}
+      <div className="absolute right-4 top-1/2 -translate-y-1/2 sm:right-6 flex flex-col gap-2">
         {controls.map(({ label, icon: Icon, onClick }) => (
           <button
             key={label}

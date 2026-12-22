@@ -64,10 +64,10 @@ export const MelonJellyPage: React.FC = () => {
           aria-hidden={!showHint}
         >
           <span className="pointer-coarse:hidden">
-            Drag across a piece to cut · Hold a piece to pick it up · Right-drag to spin · Scroll to zoom
+            Drag across a piece to cut · Hold a piece to drag it · Right-drag to spin · Scroll to zoom
           </span>
           <span className="hidden pointer-coarse:inline">
-            Swipe across a piece to cut · Hold a piece to pick it up · Two fingers to spin and zoom
+            Swipe across a piece to cut · Hold a piece to drag it · Two fingers to spin and zoom
           </span>
         </p>
         <button
