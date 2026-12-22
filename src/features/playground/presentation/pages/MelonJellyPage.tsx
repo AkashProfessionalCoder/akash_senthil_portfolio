@@ -57,13 +57,13 @@ export const MelonJellyPage: React.FC = () => {
       <div className="absolute bottom-6 sm:bottom-8 left-1/2 -translate-x-1/2 flex flex-col items-center gap-3">
         <p
           className={cn(
-            'text-xs tracking-wide transition-opacity duration-700 whitespace-nowrap',
+            'text-xs tracking-wide transition-opacity duration-700 text-center max-w-[300px] sm:max-w-none',
             showHint ? 'opacity-100' : 'opacity-0',
           )}
           style={{ color: '#8a857b' }}
           aria-hidden={!showHint}
         >
-          Swipe across it to cut · Drag it to spin · Tap to wobble
+          Swipe to cut · Drag a piece to move it · Two fingers or right-drag to spin
         </p>
         <button
           type="button"
