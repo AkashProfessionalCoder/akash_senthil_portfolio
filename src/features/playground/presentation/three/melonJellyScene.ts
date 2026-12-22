@@ -2,18 +2,17 @@ import * as THREE from 'three'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js'
 
-// A glossy jelly watermelon wedge that you spin, poke and cut with a knife.
+// A glossy jelly watermelon wedge that you can grab, stretch, fling and cut.
 //
 // Everything is built in code. Every piece of jelly is a convex outline in
 // one shared "shape space" (the flat plane of the original wedge), extruded
 // into a rounded slab. The colour bands (red flesh, cream, lime, striped
-// rind) are painted per pixel from the distance to the wedge's apex in that
-// space, so wherever you cut, the inside of each piece shows the right
-// layers and the pieces still line up. A knife swipe becomes a vertical
-// plane; each piece it crosses is clipped into two convex halves, which are
-// rebuilt as slabs and nudged apart. The wobble is a set of damped springs
-// (twist, shear, squash) that a few lines injected into
-// MeshPhysicalMaterial's vertex shader turn into a jelly-like deformation.
+// rind) and the seeds are painted per pixel from where each point sits in
+// that space, so wherever you cut, the inside of each piece shows the right
+// layers. Each piece is a soft body (see SoftLattice below): grab any spot
+// and that spot follows your finger while the rest stretches after it and
+// wobbles back. A knife swipe becomes a vertical plane; each piece it
+// crosses is clipped into two convex halves, which become new soft bodies.
 
 export interface MelonJellyScene {
   /** Puts the wedge back together in one piece. */
@@ -43,8 +42,9 @@ const MAX_PIECES = 32
 // A cut that would leave a piece narrower than this is ignored for that piece.
 const MIN_PIECE_WIDTH = 0.16
 const MIN_PIECE_AREA = 0.04
-// How far the two sides of a cut slide apart.
-const CUT_GAP = 0.13
+// How fast (scene units per second) the two sides of a cut slide apart
+// before friction stops them.
+const CUT_SPEED = 0.4
 
 const BACKGROUND = '#f1f0ec'
 
@@ -323,6 +323,10 @@ function slab(poly: Outline) {
 
 // ---------------------------------------------------------------------------
 // Material
+//
+// Colours are painted from each vertex's rest position (the restPos
+// attribute, in shape space), so the bands and seeds stay put on the jelly
+// however much the simulation stretches it.
 
 const palette = {
   uRedDeep: { value: new THREE.Color('#d8203f') },
@@ -331,50 +335,12 @@ const palette = {
   uLime: { value: new THREE.Color('#b9d47c') },
   uRind: { value: new THREE.Color('#3d7a30') },
   uStripe: { value: new THREE.Color('#123f19') },
-}
-
-interface WobbleUniforms {
-  uTwist: THREE.IUniform<number>
-  uShear: THREE.IUniform<THREE.Vector2>
-  uSquash: THREE.IUniform<number>
-  uPivot: THREE.IUniform<THREE.Vector2>
-  uTime: THREE.IUniform<number>
-  uIdle: THREE.IUniform<number>
+  uSeed: { value: new THREE.Color('#24140d') },
 }
 
 const VERTEX_PARS = /* glsl */ `
-uniform float uTwist;
-uniform vec2 uShear;
-uniform float uSquash;
-uniform vec2 uPivot;
-uniform float uTime;
-uniform float uIdle;
+attribute vec3 restPos;
 varying vec3 vShapePos;
-`
-
-const VERTEX_DEFORM = /* glsl */ `
-vShapePos = position;
-float jh = clamp(position.y / ${HEIGHT.toFixed(4)}, 0.0, 1.0);
-float jh2 = jh * jh * (3.0 - 2.0 * jh);
-
-// Squash down from the base and bulge out around the piece's centre.
-float sq = uSquash + uIdle * sin(uTime * 1.7) * 0.01;
-transformed.y *= (1.0 - sq);
-transformed.xz = uPivot + (transformed.xz - uPivot) * (1.0 + sq * 0.5);
-
-// Twist: the top turns relative to the base, more the higher up.
-float ta = uTwist * jh2;
-vec2 rel = transformed.xz - uPivot;
-float cs = cos(ta);
-float sn = sin(ta);
-transformed.xz = uPivot + vec2(rel.x * cs + rel.y * sn, -rel.x * sn + rel.y * cs);
-
-// Shear: the top slides sideways relative to the base.
-transformed.xz += uShear * jh2;
-
-// A faint surface ripple while it's moving.
-float energy = clamp(abs(uSquash) * 6.0 + length(uShear) * 4.0 + abs(uTwist) * 3.0, 0.0, 1.0);
-transformed.y += sin(position.x * 3.1 + uTime * 9.0) * sin(position.z * 2.7 - uTime * 7.5) * 0.02 * jh * energy;
 `
 
 const FRAGMENT_PARS = /* glsl */ `
@@ -385,13 +351,19 @@ uniform vec3 uCream;
 uniform vec3 uLime;
 uniform vec3 uRind;
 uniform vec3 uStripe;
+uniform vec3 uSeed;
 
 float jellyTrans = 1.0;
 float rindMask = 0.0;
 float fleshMask = 1.0;
+float seedMask = 0.0;
 
 float jHash(vec2 p) {
   return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+vec3 jHash3(vec3 p) {
+  p = vec3(dot(p, vec3(127.1, 311.7, 74.7)), dot(p, vec3(269.5, 183.3, 246.1)), dot(p, vec3(113.5, 271.9, 124.6)));
+  return fract(sin(p) * 43758.5453);
 }
 float jNoise(vec2 p) {
   vec2 i = floor(p);
@@ -399,6 +371,35 @@ float jNoise(vec2 p) {
   vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(jHash(i), jHash(i + vec2(1.0, 0.0)), u.x),
              mix(jHash(i + vec2(0.0, 1.0)), jHash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+
+// Seeds: teardrops scattered through the flesh on a jittered 3D grid,
+// pointing towards the apex. A surface shows a seed wherever it passes
+// through one, so cut faces reveal the seeds inside.
+float seeds(vec3 p) {
+  const float cell = 0.34;
+  vec3 base = floor(p / cell);
+  float best = 0.0;
+  for (int i = -1; i <= 1; i++)
+  for (int j = -1; j <= 1; j++)
+  for (int k = -1; k <= 1; k++) {
+    vec3 c = base + vec3(float(i), float(j), float(k));
+    vec3 h = jHash3(c);
+    if (h.x > 0.42) continue;
+    vec3 centre = (c + 0.2 + 0.6 * jHash3(c + 7.31)) * cell;
+    float rc = length(centre.xz) / ${RADIUS.toFixed(4)};
+    if (rc < 0.3 || rc > 0.7 || centre.y < 0.16 || centre.y > ${(HEIGHT - 0.16).toFixed(4)}) continue;
+    vec2 radial = normalize(centre.xz);
+    vec2 tangent = vec2(-radial.y, radial.x);
+    vec3 d = p - centre;
+    float a = dot(d.xz, radial);
+    float b = dot(d.xz, tangent);
+    // A teardrop: wider towards the rind, pointed towards the apex.
+    float width = 0.036 * (1.0 + 0.45 * clamp(a / 0.07, -1.0, 1.0));
+    float e = (a * a) / (0.07 * 0.07) + (b * b) / (width * width) + (d.y * d.y) / (0.045 * 0.045);
+    best = max(best, 1.0 - smoothstep(0.75, 1.0, e));
+  }
+  return best;
 }
 
 vec3 jellyColor(vec3 p) {
@@ -424,14 +425,17 @@ vec3 jellyColor(vec3 p) {
   vec3 rind = mix(uRind * 0.85, skin, tSkin);
   c = mix(c, rind, tRind);
 
+  seedMask = r < 0.74 ? seeds(p) : 0.0;
+  c = mix(c, uSeed, seedMask);
+
   rindMask = max(tLime * 0.6, tRind);
-  fleshMask = 1.0 - tCream;
-  jellyTrans = mix(1.0, 0.1, max(tCream * 0.55, rindMask));
+  fleshMask = (1.0 - tCream) * (1.0 - seedMask);
+  jellyTrans = mix(1.0, 0.1, max(max(tCream * 0.55, rindMask), seedMask));
   return c;
 }
 `
 
-function createJellyMaterial(wobble: WobbleUniforms) {
+function createJellyMaterial() {
   const material = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
     roughness: 0.14,
@@ -450,16 +454,16 @@ function createJellyMaterial(wobble: WobbleUniforms) {
   })
 
   material.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, palette, wobble)
+    Object.assign(shader.uniforms, palette)
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>\n${VERTEX_PARS}`)
-      .replace('#include <begin_vertex>', `#include <begin_vertex>\n${VERTEX_DEFORM}`)
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvShapePos = restPos;')
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>\n${FRAGMENT_PARS}`)
       .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb = jellyColor(vShapePos);')
       .replace(
         '#include <roughnessmap_fragment>',
-        '#include <roughnessmap_fragment>\nroughnessFactor = mix(roughnessFactor, 0.4, rindMask);',
+        '#include <roughnessmap_fragment>\nroughnessFactor = mix(roughnessFactor, 0.4, max(rindMask, seedMask * 0.6));',
       )
       .replace(
         '#include <emissivemap_fragment>',
@@ -473,218 +477,541 @@ function createJellyMaterial(wobble: WobbleUniforms) {
         ),
       )
   }
-  // Every jelly material compiles to the same program; only uniforms differ.
-  material.customProgramCacheKey = () => 'melon-jelly-v1'
+  material.customProgramCacheKey = () => 'melon-jelly-soft-v2'
   return material
 }
 
 // ---------------------------------------------------------------------------
-// Springs
+// Soft body
+//
+// Each piece is simulated as a lattice: a coarse 3D grid of particles laid
+// over the piece, joined by springs along the grid's edges and diagonals,
+// with a shape-matching pull back to the piece's rest shape (which is what
+// makes it jelly rather than goo). The rendered mesh rides on the lattice:
+// every vertex is a fixed blend of the eight particles around it. Grab a
+// spot and only the particles near it follow your finger; the springs drag
+// the rest along, so the jelly stretches, lags and wobbles back on its own.
+// It is integrated with semi-implicit Euler in small fixed steps, which
+// keeps the springs lively (they ring a few times before settling) and
+// stable at any frame rate.
 
-const WOBBLE_K = 150
-const WOBBLE_C = 4.8
+const CELL = 0.26
+const LAYERS = 2
+const GRAVITY = -14
+// Spring stiffness and damping between neighbouring particles (per unit mass).
+const SPRING_K = 900
+const SPRING_C = 3.5
+// Pull back towards the best-fit rest shape: the jelly's overall wobble.
+const SHAPE_K = 140
+// Fraction of velocity lost per second to the air.
+const AIR_DRAG = 0.35
+// Fraction of sliding speed lost per simulation step while touching the table.
+const FRICTION = 0.03
+const GRAB_RADIUS = 0.5
+const GRAB_K = 700
+const GRAB_C = 38
+const GRAB_LIFT = 0.32
 
-class Spring {
-  x = 0
-  v = 0
-  step(dt: number, k: number, c: number, target = 0, force = 0) {
-    const a = -k * (this.x - target) - c * this.v + force
-    this.v += a * dt
-    this.x += this.v * dt
-  }
-  get settled() {
-    return Math.abs(this.x) < 1e-3 && Math.abs(this.v) < 1e-2
-  }
+type Quat = [number, number, number, number]
+
+function quatMul(a: Quat, b: Quat): Quat {
+  return [
+    a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+    a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+    a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+    a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+  ]
 }
 
+// Rotation matrix columns of a unit quaternion.
+function quatCols(q: Quat) {
+  const [x, y, z, w] = q
+  return [
+    [1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)],
+    [2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)],
+    [2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)],
+  ]
+}
 
-// One jelly body: a mesh plus its wobble springs.
-class JellyBody {
-  readonly mesh: THREE.Mesh
-  readonly material: THREE.MeshPhysicalMaterial
-  readonly uniforms: WobbleUniforms
-  readonly twist = new Spring()
-  readonly shearX = new Spring()
-  readonly shearZ = new Spring()
-  readonly squash = new Spring()
+class SoftLattice {
+  readonly count: number
+  readonly pos: Float32Array
+  readonly vel: Float32Array
+  // Rest positions relative to the rest centre of mass.
+  readonly rel: Float32Array
+  readonly restCenter = new THREE.Vector3()
+  readonly center = new THREE.Vector3()
+  rotation: Quat = [0, 0, 0, 1]
+  private readonly ci: Uint32Array
+  private readonly cj: Uint32Array
+  private readonly len: Float32Array
+  private readonly stiff: Float32Array
+  // Skinning: for each mesh vertex, its eight particles and their weights.
+  readonly skinIndex: Uint32Array
+  readonly skinWeight: Float32Array
+  // Grabbed particles: index, pull weight, offset from the grab point.
+  grabbed: { i: number; w: number; ox: number; oy: number; oz: number }[] = []
+  readonly grabTarget = new THREE.Vector3()
 
-  constructor(geometry: THREE.BufferGeometry, pivot: THREE.Vector2, time: THREE.IUniform<number>, idle: THREE.IUniform<number>) {
-    this.uniforms = {
-      uTwist: { value: 0 },
-      uShear: { value: new THREE.Vector2() },
-      uSquash: { value: 0 },
-      uPivot: { value: pivot },
-      uTime: time,
-      uIdle: idle,
+  constructor(rest: Float32Array, place: (v: THREE.Vector3) => THREE.Vector3) {
+    const vertexCount = rest.length / 3
+    let minX = Infinity
+    let minZ = Infinity
+    let maxX = -Infinity
+    let maxZ = -Infinity
+    for (let v = 0; v < vertexCount; v++) {
+      minX = Math.min(minX, rest[v * 3])
+      maxX = Math.max(maxX, rest[v * 3])
+      minZ = Math.min(minZ, rest[v * 3 + 2])
+      maxZ = Math.max(maxZ, rest[v * 3 + 2])
     }
-    this.material = createJellyMaterial(this.uniforms)
-    this.mesh = new THREE.Mesh(geometry, this.material)
-    this.mesh.castShadow = true
+    const eps = 1e-4
+    minX -= eps
+    minZ -= eps
+    maxX += eps
+    maxZ += eps
+    const nx = Math.max(1, Math.round((maxX - minX) / CELL))
+    const nz = Math.max(1, Math.round((maxZ - minZ) / CELL))
+    const ny = LAYERS
+    const sx = (maxX - minX) / nx
+    const sz = (maxZ - minZ) / nz
+    const sy = (HEIGHT + 2 * eps) / ny
+    const minY = -eps
+
+    // Which cell each vertex falls in, and its position inside that cell.
+    const cellOf = new Int32Array(vertexCount)
+    const frac = new Float32Array(vertexCount * 3)
+    const activeCells = new Set<number>()
+    const cellId = (i: number, j: number, k: number) => (j * nz + k) * nx + i
+    for (let v = 0; v < vertexCount; v++) {
+      const fx = (rest[v * 3] - minX) / sx
+      const fy = (rest[v * 3 + 1] - minY) / sy
+      const fz = (rest[v * 3 + 2] - minZ) / sz
+      const i = THREE.MathUtils.clamp(Math.floor(fx), 0, nx - 1)
+      const j = THREE.MathUtils.clamp(Math.floor(fy), 0, ny - 1)
+      const k = THREE.MathUtils.clamp(Math.floor(fz), 0, nz - 1)
+      const c = cellId(i, j, k)
+      cellOf[v] = c
+      frac[v * 3] = fx - i
+      frac[v * 3 + 1] = fy - j
+      frac[v * 3 + 2] = fz - k
+      activeCells.add(c)
+    }
+
+    // Particles at the corners of every cell the mesh touches.
+    const nodeOf = new Map<number, number>()
+    const restNodes: number[] = []
+    const nodeId = (i: number, j: number, k: number) => {
+      const key = (j * (nz + 1) + k) * (nx + 1) + i
+      let n = nodeOf.get(key)
+      if (n === undefined) {
+        n = restNodes.length / 3
+        nodeOf.set(key, n)
+        restNodes.push(minX + i * sx, minY + j * sy, minZ + k * sz)
+      }
+      return n
+    }
+    const corners = (c: number) => {
+      const i = c % nx
+      const k = Math.floor(c / nx) % nz
+      const j = Math.floor(c / (nx * nz))
+      const out: number[] = []
+      for (let dj = 0; dj <= 1; dj++) for (let dk = 0; dk <= 1; dk++) for (let di = 0; di <= 1; di++) out.push(nodeId(i + di, j + dj, k + dk))
+      return out // index = di + 2*dk + 4*dj
+    }
+    const cellCorners = new Map<number, number[]>()
+    for (const c of activeCells) cellCorners.set(c, corners(c))
+
+    this.count = restNodes.length / 3
+    this.pos = new Float32Array(this.count * 3)
+    this.vel = new Float32Array(this.count * 3)
+    this.rel = new Float32Array(this.count * 3)
+    for (let n = 0; n < this.count; n++) this.restCenter.add(new THREE.Vector3(restNodes[n * 3], restNodes[n * 3 + 1], restNodes[n * 3 + 2]))
+    this.restCenter.divideScalar(this.count)
+    const tmp = new THREE.Vector3()
+    for (let n = 0; n < this.count; n++) {
+      tmp.set(restNodes[n * 3], restNodes[n * 3 + 1], restNodes[n * 3 + 2])
+      this.rel[n * 3] = tmp.x - this.restCenter.x
+      this.rel[n * 3 + 1] = tmp.y - this.restCenter.y
+      this.rel[n * 3 + 2] = tmp.z - this.restCenter.z
+      place(tmp)
+      this.pos[n * 3] = tmp.x
+      this.pos[n * 3 + 1] = tmp.y
+      this.pos[n * 3 + 2] = tmp.z
+    }
+
+    // Springs: the 28 pairs inside each cell (edges, face and body
+    // diagonals), shared between neighbouring cells.
+    const pairs = new Map<number, number>()
+    const stiffness = [1, 1, 0.75, 1, 0.75, 0.75, 0.55]
+    for (const cs of cellCorners.values()) {
+      for (let a = 0; a < 8; a++) {
+        for (let b = a + 1; b < 8; b++) {
+          const diff = a ^ b
+          const bits = (diff & 1) + ((diff >> 1) & 1) + ((diff >> 2) & 1)
+          const p = Math.min(cs[a], cs[b])
+          const q = Math.max(cs[a], cs[b])
+          pairs.set(p * this.count + q, stiffness[bits === 1 ? 0 : bits === 2 ? 2 : 6])
+        }
+      }
+    }
+    this.ci = new Uint32Array(pairs.size)
+    this.cj = new Uint32Array(pairs.size)
+    this.len = new Float32Array(pairs.size)
+    this.stiff = new Float32Array(pairs.size)
+    let s = 0
+    for (const [key, k] of pairs) {
+      const p = Math.floor(key / this.count)
+      const q = key % this.count
+      this.ci[s] = p
+      this.cj[s] = q
+      this.len[s] = Math.hypot(
+        restNodes[q * 3] - restNodes[p * 3],
+        restNodes[q * 3 + 1] - restNodes[p * 3 + 1],
+        restNodes[q * 3 + 2] - restNodes[p * 3 + 2],
+      )
+      this.stiff[s] = k
+      s++
+    }
+
+    // Trilinear skinning weights.
+    this.skinIndex = new Uint32Array(vertexCount * 8)
+    this.skinWeight = new Float32Array(vertexCount * 8)
+    for (let v = 0; v < vertexCount; v++) {
+      const cs = cellCorners.get(cellOf[v])!
+      const fx = frac[v * 3]
+      const fy = frac[v * 3 + 1]
+      const fz = frac[v * 3 + 2]
+      for (let c = 0; c < 8; c++) {
+        const di = c & 1
+        const dk = (c >> 1) & 1
+        const dj = (c >> 2) & 1
+        this.skinIndex[v * 8 + c] = cs[c]
+        this.skinWeight[v * 8 + c] = (di ? fx : 1 - fx) * (dk ? fz : 1 - fz) * (dj ? fy : 1 - fy)
+      }
+    }
+    this.updateFrame()
   }
 
-  copyWobbleFrom(other: JellyBody) {
-    for (const key of ['twist', 'shearX', 'shearZ', 'squash'] as const) {
-      this[key].x = other[key].x
-      this[key].v = other[key].v
+  /** Current centre of mass and best-fit rotation (shape matching). */
+  updateFrame() {
+    const p = this.pos
+    let cx = 0
+    let cy = 0
+    let cz = 0
+    for (let n = 0; n < this.count; n++) {
+      cx += p[n * 3]
+      cy += p[n * 3 + 1]
+      cz += p[n * 3 + 2]
     }
+    cx /= this.count
+    cy /= this.count
+    cz /= this.count
+    this.center.set(cx, cy, cz)
+    // A = sum (p - c) q^T, as three columns.
+    const A = [
+      [0, 0, 0],
+      [0, 0, 0],
+      [0, 0, 0],
+    ]
+    for (let n = 0; n < this.count; n++) {
+      const px = p[n * 3] - cx
+      const py = p[n * 3 + 1] - cy
+      const pz = p[n * 3 + 2] - cz
+      const qx = this.rel[n * 3]
+      const qy = this.rel[n * 3 + 1]
+      const qz = this.rel[n * 3 + 2]
+      A[0][0] += px * qx
+      A[0][1] += py * qx
+      A[0][2] += pz * qx
+      A[1][0] += px * qy
+      A[1][1] += py * qy
+      A[1][2] += pz * qy
+      A[2][0] += px * qz
+      A[2][1] += py * qz
+      A[2][2] += pz * qz
+    }
+    // Rotation extraction by iteration (Müller et al. 2016), warm-started
+    // from last frame's rotation.
+    let q = this.rotation
+    for (let it = 0; it < 8; it++) {
+      const R = quatCols(q)
+      let ox = 0
+      let oy = 0
+      let oz = 0
+      let dot = 0
+      for (let c = 0; c < 3; c++) {
+        const r = R[c]
+        const a = A[c]
+        ox += r[1] * a[2] - r[2] * a[1]
+        oy += r[2] * a[0] - r[0] * a[2]
+        oz += r[0] * a[1] - r[1] * a[0]
+        dot += r[0] * a[0] + r[1] * a[1] + r[2] * a[2]
+      }
+      const inv = 1 / (Math.abs(dot) + 1e-9)
+      ox *= inv
+      oy *= inv
+      oz *= inv
+      const w = Math.hypot(ox, oy, oz)
+      if (w < 1e-9) break
+      const h = Math.sin(w / 2) / w
+      q = quatMul([ox * h, oy * h, oz * h, Math.cos(w / 2)], q)
+      const l = Math.hypot(q[0], q[1], q[2], q[3])
+      q = [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    }
+    this.rotation = q
   }
 
-  step(dt: number, twistForce: number, shearForce: THREE.Vector2) {
-    this.twist.step(dt, WOBBLE_K * 0.8, WOBBLE_C, 0, twistForce)
-    this.shearX.step(dt, WOBBLE_K, WOBBLE_C, 0, shearForce.x)
-    this.shearZ.step(dt, WOBBLE_K, WOBBLE_C, 0, shearForce.y)
-    this.squash.step(dt, WOBBLE_K * 1.3, WOBBLE_C * 1.2)
-    this.twist.x = THREE.MathUtils.clamp(this.twist.x, -0.3, 0.3)
-    this.squash.x = THREE.MathUtils.clamp(this.squash.x, -0.25, 0.32)
-    this.uniforms.uTwist.value = this.twist.x
-    this.uniforms.uShear.value.set(
-      THREE.MathUtils.clamp(this.shearX.x, -0.4, 0.4),
-      THREE.MathUtils.clamp(this.shearZ.x, -0.4, 0.4),
+  /** Maps a point in this piece's current frame back to rest space. */
+  toRest(v: THREE.Vector3) {
+    const R = quatCols(this.rotation)
+    const dx = v.x - this.center.x
+    const dy = v.y - this.center.y
+    const dz = v.z - this.center.z
+    // R^T d: dot with each column.
+    return new THREE.Vector3(
+      R[0][0] * dx + R[0][1] * dy + R[0][2] * dz + this.restCenter.x,
+      R[1][0] * dx + R[1][1] * dy + R[1][2] * dz + this.restCenter.y,
+      R[2][0] * dx + R[2][1] * dy + R[2][2] * dz + this.restCenter.z,
     )
-    this.uniforms.uSquash.value = this.squash.x
   }
 
-  dispose() {
-    this.material.dispose()
-    this.mesh.geometry.dispose()
+  /** Maps a rest-space point to where it sits now, rigidly. */
+  fromRest(v: THREE.Vector3) {
+    const R = quatCols(this.rotation)
+    const dx = v.x - this.restCenter.x
+    const dy = v.y - this.restCenter.y
+    const dz = v.z - this.restCenter.z
+    return new THREE.Vector3(
+      R[0][0] * dx + R[1][0] * dy + R[2][0] * dz + this.center.x,
+      R[0][1] * dx + R[1][1] * dy + R[2][1] * dz + this.center.y,
+      R[0][2] * dx + R[1][2] * dy + R[2][2] * dz + this.center.z,
+    )
+  }
+
+  grab(point: THREE.Vector3) {
+    this.grabbed = []
+    const p = this.pos
+    for (let n = 0; n < this.count; n++) {
+      const dx = p[n * 3] - point.x
+      const dy = p[n * 3 + 1] - point.y
+      const dz = p[n * 3 + 2] - point.z
+      const d = Math.hypot(dx, dy, dz)
+      if (d < GRAB_RADIUS) this.grabbed.push({ i: n, w: 1 - d / GRAB_RADIUS, ox: dx, oy: dy, oz: dz })
+    }
+    if (this.grabbed.length === 0) {
+      // Nothing that close: take the nearest particle.
+      let best = 0
+      let bestD = Infinity
+      for (let n = 0; n < this.count; n++) {
+        const d = Math.hypot(p[n * 3] - point.x, p[n * 3 + 1] - point.y, p[n * 3 + 2] - point.z)
+        if (d < bestD) {
+          bestD = d
+          best = n
+        }
+      }
+      this.grabbed.push({ i: best, w: 1, ox: p[best * 3] - point.x, oy: p[best * 3 + 1] - point.y, oz: p[best * 3 + 2] - point.z })
+    }
+    this.grabTarget.copy(point)
+  }
+
+  release() {
+    this.grabbed = []
+  }
+
+  /** Adds `impulse` (a velocity) to particles near `point`, fading out. */
+  kick(point: THREE.Vector3, impulse: THREE.Vector3, radius: number) {
+    const p = this.pos
+    for (let n = 0; n < this.count; n++) {
+      const d = Math.hypot(p[n * 3] - point.x, p[n * 3 + 1] - point.y, p[n * 3 + 2] - point.z)
+      if (d > radius) continue
+      const w = 1 - d / radius
+      this.vel[n * 3] += impulse.x * w
+      this.vel[n * 3 + 1] += impulse.y * w
+      this.vel[n * 3 + 2] += impulse.z * w
+    }
+  }
+
+  /** Gives every particle the same extra velocity. */
+  push(vx: number, vy: number, vz: number) {
+    for (let n = 0; n < this.count; n++) {
+      this.vel[n * 3] += vx
+      this.vel[n * 3 + 1] += vy
+      this.vel[n * 3 + 2] += vz
+    }
+  }
+
+  step(dt: number) {
+    const p = this.pos
+    const v = this.vel
+    const n3 = this.count * 3
+
+    // Springs between neighbours, with damping along each spring.
+    for (let s = 0; s < this.len.length; s++) {
+      const a = this.ci[s] * 3
+      const b = this.cj[s] * 3
+      const dx = p[b] - p[a]
+      const dy = p[b + 1] - p[a + 1]
+      const dz = p[b + 2] - p[a + 2]
+      const l = Math.sqrt(dx * dx + dy * dy + dz * dz)
+      if (l < 1e-9) continue
+      const ux = dx / l
+      const uy = dy / l
+      const uz = dz / l
+      const rel = (v[b] - v[a]) * ux + (v[b + 1] - v[a + 1]) * uy + (v[b + 2] - v[a + 2]) * uz
+      const f = (SPRING_K * (l - this.len[s]) + SPRING_C * rel) * this.stiff[s] * dt
+      v[a] += ux * f
+      v[a + 1] += uy * f
+      v[a + 2] += uz * f
+      v[b] -= ux * f
+      v[b + 1] -= uy * f
+      v[b + 2] -= uz * f
+    }
+
+    // Shape matching as a spring: every particle is pulled towards where the
+    // rest shape, best fitted to the particles right now, says it belongs.
+    this.updateFrame()
+    const R = quatCols(this.rotation)
+    const c = this.center
+    const ks = SHAPE_K * dt
+    for (let n = 0; n < this.count; n++) {
+      const qx = this.rel[n * 3]
+      const qy = this.rel[n * 3 + 1]
+      const qz = this.rel[n * 3 + 2]
+      v[n * 3] += (R[0][0] * qx + R[1][0] * qy + R[2][0] * qz + c.x - p[n * 3]) * ks
+      v[n * 3 + 1] += (R[0][1] * qx + R[1][1] * qy + R[2][1] * qz + c.y - p[n * 3 + 1]) * ks
+      v[n * 3 + 2] += (R[0][2] * qx + R[1][2] * qy + R[2][2] * qz + c.z - p[n * 3 + 2]) * ks
+    }
+
+    // The grabbed spot is pulled firmly towards the finger.
+    for (const gr of this.grabbed) {
+      const n = gr.i * 3
+      const w = gr.w * dt
+      v[n] += (GRAB_K * (this.grabTarget.x + gr.ox - p[n]) - GRAB_C * v[n]) * w
+      v[n + 1] += (GRAB_K * (this.grabTarget.y + gr.oy - p[n + 1]) - GRAB_C * v[n + 1]) * w
+      v[n + 2] += (GRAB_K * (this.grabTarget.z + gr.oz - p[n + 2]) - GRAB_C * v[n + 2]) * w
+    }
+
+    const drag = Math.exp(-AIR_DRAG * dt)
+    const g = GRAVITY * dt
+    for (let n = 0; n < n3; n += 3) {
+      v[n] *= drag
+      v[n + 1] = (v[n + 1] + g) * drag
+      v[n + 2] *= drag
+      p[n] += v[n] * dt
+      p[n + 1] += v[n + 1] * dt
+      p[n + 2] += v[n + 2] * dt
+      // The table: no sinking through, a soft bounce, and friction.
+      if (p[n + 1] < 0) {
+        p[n + 1] = 0
+        // A hard landing bounces a little; resting contact doesn't jitter.
+        if (v[n + 1] < 0) v[n + 1] = v[n + 1] < -1 ? v[n + 1] * -0.15 : 0
+        v[n] *= 1 - FRICTION
+        v[n + 2] *= 1 - FRICTION
+      }
+    }
+  }
+
+  /** Writes skinned vertex positions into `out`. */
+  skin(out: Float32Array) {
+    const p = this.pos
+    const vertexCount = out.length / 3
+    for (let v = 0; v < vertexCount; v++) {
+      let x = 0
+      let y = 0
+      let z = 0
+      for (let c = 0; c < 8; c++) {
+        const w = this.skinWeight[v * 8 + c]
+        if (w === 0) continue
+        const n = this.skinIndex[v * 8 + c] * 3
+        x += p[n] * w
+        y += p[n + 1] * w
+        z += p[n + 2] * w
+      }
+      out[v * 3] = x
+      out[v * 3 + 1] = y
+      out[v * 3 + 2] = z
+    }
+  }
+
+  /** Largest particle speed, to know when the piece is at rest. */
+  motion() {
+    let m = 0
+    const v = this.vel
+    for (let n = 0; n < this.count * 3; n += 3) m = Math.max(m, Math.abs(v[n]) + Math.abs(v[n + 1]) + Math.abs(v[n + 2]))
+    return m
   }
 }
 
-const UP = new THREE.Vector3(0, 1, 0)
-
-// A piece of jelly: its outline in shape space, a slab built from it, and
-// springs that slide, turn and lift it to where it was pushed or dragged.
+// A piece of jelly: its outline in shape space, the mesh built from it and
+// the lattice that simulates it.
 class JellyPiece {
   readonly outline: Outline
-  readonly centroid: THREE.Vector2
   readonly area: number
   readonly radius: number
-  readonly group = new THREE.Group()
-  readonly body: JellyBody
-  readonly px = new Spring()
-  readonly pz = new Spring()
-  readonly py = new Spring()
-  readonly rot = new Spring()
-  tx = 0
-  tz = 0
-  trot = 0
-  held = false
-  // A coarse copy of the outline around the centroid, for bumping.
-  private readonly hull: THREE.Vector2[]
-  private prevVel = new THREE.Vector3()
+  readonly mesh: THREE.Mesh
+  readonly lattice: SoftLattice
+  // Particles that sit inside the piece's outline: the ones used for
+  // bumping into other pieces (the lattice's outer particles overhang the
+  // jelly, so neighbours would collide before they touch).
+  readonly colliders: number[] = []
+  private readonly positions: Float32Array
+  private readonly skinnedAt: Float32Array
 
-  constructor(outline: Outline, time: THREE.IUniform<number>, idle: THREE.IUniform<number>) {
+  constructor(outline: Outline, material: THREE.Material, place: (v: THREE.Vector3) => THREE.Vector3) {
     this.outline = outline
-    this.centroid = outlineCentroid(outline)
     this.area = Math.abs(outlineArea(outline))
-    this.radius = outlineRadius(outline, this.centroid)
-    // The group sits at the centroid; the mesh is offset so its shape-space
-    // coordinates (which the shader paints from) stay untouched.
-    const local = this.localCentroid
-    this.body = new JellyBody(slab(outline), local, time, idle)
-    this.body.mesh.position.set(-local.x, 0, -local.y)
-    this.group.add(this.body.mesh)
-    const step = Math.max(1, Math.ceil(outline.length / 24))
-    this.hull = outline
-      .filter((_, i) => i % step === 0)
-      .map((p) => new THREE.Vector2(p.x - this.centroid.x, -(p.y - this.centroid.y)))
-  }
-
-  /** The centroid in the mesh's own XZ (shape y -> scene -z). */
-  get localCentroid() {
-    return new THREE.Vector2(this.centroid.x, -this.centroid.y)
-  }
-
-  /** The outline where the piece is now, in the body's XZ. */
-  worldHull() {
-    const c = Math.cos(this.rot.x)
-    const s = Math.sin(this.rot.x)
-    // Same rotation as rotation.y: x' = x cos + z sin, z' = -x sin + z cos.
-    return this.hull.map((p) => new THREE.Vector2(this.px.x + p.x * c + p.y * s, this.pz.x - p.x * s + p.y * c))
-  }
-
-  place(x: number, z: number, rot: number) {
-    this.px.x = this.tx = x
-    this.pz.x = this.tz = z
-    this.rot.x = this.trot = rot
-    this.prevVel.set(0, 0, 0)
-    this.sync()
-  }
-
-  step(dt: number, twistForce: number) {
-    // Held pieces follow the finger closely; loose ones settle softly.
-    const k = this.held ? 260 : 70
-    const c = this.held ? 20 : 9
-    this.px.step(dt, k, c, this.tx)
-    this.pz.step(dt, k, c, this.tz)
-    this.rot.step(dt, 70, 9, this.trot)
-    const wasAbove = this.py.x > 0.02
-    this.py.step(dt, 160, 9, this.held ? 0.16 : 0)
-    if (this.py.x < 0) {
-      // Landing: stop at the table and squash a little, harder if it fell fast.
-      if (wasAbove || this.py.v < -0.6) this.body.squash.v += Math.min(3.2, -this.py.v * 1.6)
-      this.py.x = 0
-      this.py.v = 0
+    const centroid = outlineCentroid(outline)
+    this.radius = outlineRadius(outline, centroid)
+    const geometry = slab(outline)
+    const rest = (geometry.getAttribute('position') as THREE.BufferAttribute).array as Float32Array
+    geometry.setAttribute('restPos', new THREE.BufferAttribute(rest.slice(), 3))
+    this.lattice = new SoftLattice(rest, place)
+    this.positions = rest
+    ;(geometry.getAttribute('position') as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage)
+    this.mesh = new THREE.Mesh(geometry, material)
+    this.mesh.castShadow = true
+    const L = this.lattice
+    let nearest = 0
+    let nearestD = Infinity
+    for (let n = 0; n < L.count; n++) {
+      const x = L.rel[n * 3] + L.restCenter.x
+      const z = L.rel[n * 3 + 2] + L.restCenter.z
+      if (insideConvex(outline, new THREE.Vector2(x, -z))) this.colliders.push(n)
+      const d = Math.hypot(x - centroid.x, z + centroid.y)
+      if (d < nearestD) {
+        nearestD = d
+        nearest = n
+      }
     }
-
-    // The jelly's inertia: moving the piece leaves its top leaning back, and
-    // speeding up or stopping makes it slosh.
-    const vel = new THREE.Vector3(this.px.v, 0, this.pz.v)
-    const acc = vel.clone().sub(this.prevVel).divideScalar(Math.max(dt, 1e-4))
-    this.prevVel.copy(vel)
-    const push = vel.multiplyScalar(this.held ? 16 : 8).add(acc.multiplyScalar(this.held ? 0.9 : 0.5))
-    push.applyAxisAngle(UP, -this.rot.x)
-    this.body.step(dt, twistForce, new THREE.Vector2(-push.x, -push.z))
-    this.sync()
+    if (this.colliders.length === 0) this.colliders.push(nearest)
+    this.skinnedAt = new Float32Array(L.pos.length)
+    this.refresh(true)
   }
 
-  private sync() {
-    this.group.position.set(this.px.x, this.py.x, this.pz.x)
-    this.group.rotation.y = this.rot.x
+  get held() {
+    return this.lattice.grabbed.length > 0
+  }
+
+  /** Re-skins the mesh if the lattice has moved visibly since last time. */
+  refresh(force = false) {
+    const p = this.lattice.pos
+    if (!force) {
+      let moved = 0
+      for (let i = 0; i < p.length; i++) moved = Math.max(moved, Math.abs(p[i] - this.skinnedAt[i]))
+      if (moved < 0.0015) return
+    }
+    this.skinnedAt.set(p)
+    const geometry = this.mesh.geometry
+    this.lattice.skin(this.positions)
+    geometry.getAttribute('position').needsUpdate = true
+    geometry.computeVertexNormals()
+    geometry.computeBoundingSphere()
   }
 
   dispose() {
-    this.body.dispose()
+    this.mesh.geometry.dispose()
   }
-}
-
-// Separating-axis test for two convex outlines. Returns the shortest push
-// that moves b off a, or null if they don't overlap.
-function overlapPush(a: THREE.Vector2[], b: THREE.Vector2[]) {
-  let best = Infinity
-  const axis = new THREE.Vector2()
-  for (const poly of [a, b]) {
-    for (let i = 0; i < poly.length; i++) {
-      const p = poly[i]
-      const q = poly[(i + 1) % poly.length]
-      const n = new THREE.Vector2(-(q.y - p.y), q.x - p.x)
-      const len = n.length()
-      if (len < 1e-6) continue
-      n.divideScalar(len)
-      let minA = Infinity
-      let maxA = -Infinity
-      let minB = Infinity
-      let maxB = -Infinity
-      for (const v of a) {
-        const d = v.dot(n)
-        minA = Math.min(minA, d)
-        maxA = Math.max(maxA, d)
-      }
-      for (const v of b) {
-        const d = v.dot(n)
-        minB = Math.min(minB, d)
-        maxB = Math.max(maxB, d)
-      }
-      const overlap = Math.min(maxA - minB, maxB - minA)
-      if (overlap <= 0) return null
-      if (overlap < best) {
-        best = overlap
-        // Point the push from a towards b.
-        axis.copy(n).multiplyScalar(maxA - minB < maxB - minA ? 1 : -1)
-      }
-    }
-  }
-  return axis.multiplyScalar(best)
 }
 
 // ---------------------------------------------------------------------------
@@ -706,7 +1033,10 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   canvas.style.height = '100%'
   canvas.style.touchAction = 'none'
   canvas.style.cursor = 'crosshair'
-  canvas.setAttribute('aria-label', 'Interactive 3D jelly watermelon. Swipe across it to cut it, drag a piece to move it, use two fingers to spin it, tap a piece to make it wobble.')
+  canvas.setAttribute(
+    'aria-label',
+    'Interactive 3D jelly watermelon. Swipe across it to cut it, grab any spot and pull to stretch and move it, use two fingers to spin it, tap it to make it wobble.',
+  )
   canvas.setAttribute('role', 'img')
   container.appendChild(canvas)
 
@@ -759,23 +1089,17 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   scene.add(ground)
 
   // turntable spins about the world Y axis; body recentres the pieces on it.
+  // The simulation runs in body space.
   const turntable = new THREE.Group()
   scene.add(turntable)
   const body = new THREE.Group()
   turntable.add(body)
 
-  const time: THREE.IUniform<number> = { value: 0 }
-  const idle: THREE.IUniform<number> = { value: reducedMotion ? 0 : 1 }
-
+  const material = createJellyMaterial()
   let pieces: JellyPiece[] = []
 
-  function addPiece(piece: JellyPiece) {
-    pieces.push(piece)
-    body.add(piece.group)
-  }
-
   function removePiece(piece: JellyPiece) {
-    body.remove(piece.group)
+    body.remove(piece.mesh)
     piece.dispose()
   }
 
@@ -785,33 +1109,31 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     let z = 0
     for (const p of pieces) {
       a += p.area
-      x += p.tx * p.area
-      z += p.tz * p.area
+      x += p.lattice.center.x * p.area
+      z += p.lattice.center.z * p.area
     }
     return a > 0 ? new THREE.Vector2(x / a, z / a) : new THREE.Vector2()
   }
 
-  function buildWhole() {
+  function buildWhole(drop: boolean) {
     for (const p of pieces) removePiece(p)
     pieces = []
-    const whole = new JellyPiece(wedgeOutline(), time, idle)
-    const c = whole.localCentroid
-    whole.place(c.x, c.y, 0)
-    addPiece(whole)
+    // Rest space is body space for the whole wedge; it can start a little
+    // above the table and drop in with a wobble.
+    const lift = drop ? 0.6 : 0
+    const whole = new JellyPiece(wedgeOutline(), material, (v) => v.setY(v.y + lift))
+    pieces.push(whole)
+    body.add(whole.mesh)
     const center = layoutCenter()
     body.position.set(-center.x, 0, -center.y)
     options.onPiecesChange?.(pieces.length)
-    return whole
   }
-  buildWhole()
+  buildWhole(!reducedMotion)
 
   // Start with the rind towards the viewer's lower left, like a slice set
   // down on a table.
   let rotY = -2.6
   let velY = 0
-  let prevRotY = rotY
-  let omega = 0
-  let prevOmega = 0
   let elevation = 0.62
   let targetElevation = elevation
   let camDist = 0
@@ -838,13 +1160,15 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     // Fit every piece both ways, easing out as cuts spread them apart.
     const center = layoutCenter()
     let extent = 0
-    for (const p of pieces) extent = Math.max(extent, Math.hypot(p.tx - center.x, p.tz - center.y) + p.radius)
+    for (const p of pieces) {
+      extent = Math.max(extent, Math.hypot(p.lattice.center.x - center.x, p.lattice.center.z - center.y) + p.radius)
+    }
     const halfW = Math.max(1.9, extent + 0.35)
     const vHalf = THREE.MathUtils.degToRad(camera.fov / 2)
     const byHeight = 6.2 * (halfW / 2)
     const byWidth = halfW / (Math.tan(vHalf) * camera.aspect) + 1.2
     const target = Math.max(byHeight, byWidth)
-    // Hold the zoom while a piece is being dragged, so it stays under the finger.
+    // Hold the zoom while a piece is held, so it stays under the finger.
     if (camDist === 0) camDist = target
     else if (!heldPiece) camDist += (target - camDist) * Math.min(1, frameDt * 2)
     camera.position.set(0, Math.sin(elevation) * camDist + cameraTarget.y, Math.cos(elevation) * camDist)
@@ -866,11 +1190,11 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   function pick(clientX: number, clientY: number) {
     setRay(clientX, clientY)
     const hit = raycaster.intersectObjects(
-      pieces.map((p) => p.body.mesh),
+      pieces.map((p) => p.mesh),
       false,
     )[0]
     if (!hit) return null
-    const piece = pieces.find((p) => p.body.mesh === hit.object)
+    const piece = pieces.find((p) => p.mesh === hit.object)
     return piece ? { piece, point: hit.point } : null
   }
 
@@ -880,28 +1204,34 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     return raycaster.ray.intersectPlane(knifePlane, new THREE.Vector3())
   }
 
-  function toShape(piece: JellyPiece, world: THREE.Vector3) {
-    const local = piece.body.mesh.worldToLocal(world.clone())
-    return new THREE.Vector2(local.x, -local.z)
+  function toBody(world: THREE.Vector3) {
+    body.updateMatrixWorld()
+    return body.worldToLocal(world.clone())
+  }
+
+  // A body-space point in a piece's shape space (rest XZ, shape y = -z).
+  function toShape(piece: JellyPiece, bodyPoint: THREE.Vector3) {
+    const r = piece.lattice.toRest(bodyPoint)
+    return new THREE.Vector2(r.x, -r.z)
   }
 
   function overJelly(world: THREE.Vector3) {
-    return pieces.some((p) => insideConvex(p.outline, toShape(p, world)))
+    const b = toBody(world)
+    return pieces.some((p) => insideConvex(p.outline, toShape(p, b)))
   }
 
   // ---- the knife
   function cut(from: THREE.Vector3, to: THREE.Vector3) {
-    scene.updateMatrixWorld()
     // Lengthen the stroke a little at both ends so a swipe that stops just
     // short of an edge still goes through.
     const dir = to.clone().sub(from).setY(0)
     if (dir.lengthSq() < 1e-4) return
     dir.normalize()
-    const a = from.clone().addScaledVector(dir, -0.35)
-    const b = to.clone().addScaledVector(dir, 0.35)
+    const a = toBody(from.clone().addScaledVector(dir, -0.35))
+    const b = toBody(to.clone().addScaledVector(dir, 0.35))
 
     const next: JellyPiece[] = []
-    const fresh = new Set<JellyPiece>()
+    const fresh: JellyPiece[] = []
     let changed = false
     pieces.forEach((piece, index) => {
       // Pieces so far, counting this one and the ones still to come.
@@ -915,44 +1245,29 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
         return
       }
       changed = true
-      const parentLocal = piece.localCentroid
       for (const half of halves) {
-        const child = new JellyPiece(half, time, idle)
-        // Keep the child exactly where that part of the parent was.
-        const offset = new THREE.Vector3(child.localCentroid.x - parentLocal.x, 0, child.localCentroid.y - parentLocal.y)
-        offset.applyAxisAngle(UP, piece.rot.x)
-        child.place(piece.px.x + offset.x, piece.pz.x + offset.z, piece.rot.x)
-        child.tx = piece.tx + offset.x
-        child.tz = piece.tz + offset.z
-        child.trot = piece.trot
-        child.px.v = piece.px.v
-        child.pz.v = piece.pz.v
-        child.body.copyWobbleFrom(piece.body)
-        child.body.squash.v += 1.8
+        // The new piece starts exactly where that part of the parent is,
+        // following the parent's current position and turn.
+        const child = new JellyPiece(half, material, (v) => v.copy(piece.lattice.fromRest(v)))
         next.push(child)
-        fresh.add(child)
-        body.add(child.group)
+        fresh.push(child)
+        body.add(child.mesh)
       }
-      body.remove(piece.group)
-      piece.dispose()
+      removePiece(piece)
     })
     if (!changed) return
     pieces = next
 
-    // Slide everything on each side of the cut away from the knife's line,
-    // in the body's frame.
-    const inv = body.matrixWorld.clone().invert()
-    const A = a.clone().applyMatrix4(inv)
-    const B = b.clone().applyMatrix4(inv)
-    const d = new THREE.Vector2(B.x - A.x, B.z - A.z).normalize()
+    // Nudge everything on each side of the cut away from the knife's line,
+    // and give the fresh halves a wobble.
+    const d = new THREE.Vector2(b.x - a.x, b.z - a.z).normalize()
     const n = new THREE.Vector2(-d.y, d.x)
+    const speed = CUT_SPEED
     for (const p of pieces) {
-      const side = Math.sign(d.x * (p.tz - A.z) - d.y * (p.tx - A.x)) || 1
-      p.tx += n.x * side * (CUT_GAP / 2)
-      p.tz += n.y * side * (CUT_GAP / 2)
-      p.px.v += n.x * side * 1.4
-      p.pz.v += n.y * side * 1.4
-      if (fresh.has(p)) p.trot += side * 0.05
+      const c = p.lattice.center
+      const side = Math.sign(d.x * (c.z - a.z) - d.y * (c.x - a.x)) || 1
+      p.lattice.push(n.x * side * speed, 0, n.y * side * speed)
+      if (fresh.includes(p)) p.lattice.kick(c, new THREE.Vector3(0, -1.6, 0), p.radius * 1.2)
     }
     options.onPiecesChange?.(pieces.length)
   }
@@ -986,9 +1301,9 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
 
   // ---- pointer input
   //
-  // Start on the jelly: grab that piece and drag it around. Start anywhere
-  // else: draw the knife. Two fingers (or a right-button or Shift drag with a
-  // mouse) spin the plate and tilt the view. A quick tap on a piece pokes it.
+  // Press on the jelly: grab that spot and pull. Start anywhere else: draw
+  // the knife. Two fingers (or a right-button or Shift drag with a mouse)
+  // spin the plate and tilt the view. A quick tap on the jelly pokes it.
   type Mode = 'none' | 'hold' | 'spin' | 'knife'
   let mode: Mode = 'none'
   const pointers = new Map<number, { x: number; y: number }>()
@@ -1002,7 +1317,11 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   let knifeFrom: THREE.Vector3 | null = null
   let knifeLast: THREE.Vector3 | null = null
   let heldPiece: JellyPiece | null = null
-  const grabOffset = new THREE.Vector2()
+  // The grab follows the pointer on a level plane at the height it was
+  // grabbed, lifted a little while held.
+  const holdPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
+  const holdPoint = new THREE.Vector3()
+  let holdLift = 0
   let interacted = false
 
   function noteInteraction() {
@@ -1013,34 +1332,13 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     }
   }
 
-  function poke(piece: JellyPiece, worldPoint: THREE.Vector3) {
-    const target = piece.body
-    const local = target.mesh.worldToLocal(worldPoint.clone())
-    const c = target.uniforms.uPivot.value
-    const away = new THREE.Vector2(c.x - local.x, c.y - local.z)
-    if (away.lengthSq() > 1e-6) away.normalize()
-    target.squash.v += 2.6
-    target.shearX.v += away.x * 1.6
-    target.shearZ.v += away.y * 1.6
-    target.twist.v += (Math.random() - 0.5) * 1.2
-  }
-
   function trailPoint(x: number, y: number) {
     const rect = canvas.getBoundingClientRect()
     trailPoints.push({ x: x - rect.left, y: y - rect.top, t: now })
   }
 
-  /** The pointer's spot on the knife plane, in the body's XZ. */
-  function bodyPoint(clientX: number, clientY: number) {
-    const p = knifePoint(clientX, clientY)
-    if (!p) return null
-    body.updateMatrixWorld()
-    const local = body.worldToLocal(p)
-    return new THREE.Vector2(local.x, local.z)
-  }
-
   function release() {
-    if (heldPiece) heldPiece.held = false
+    heldPiece?.lattice.release()
     heldPiece = null
   }
 
@@ -1073,12 +1371,15 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       return
     }
     const hit = pick(e.clientX, e.clientY)
-    const grab = hit && bodyPoint(e.clientX, e.clientY)
-    if (hit && grab) {
+    if (hit) {
       mode = 'hold'
       heldPiece = hit.piece
-      heldPiece.held = true
-      grabOffset.set(heldPiece.tx - grab.x, heldPiece.tz - grab.y)
+      const p = toBody(hit.point)
+      heldPiece.lattice.grab(p)
+      holdPoint.copy(p)
+      holdLift = 0
+      // A level plane through the grab point, in world space.
+      holdPlane.set(new THREE.Vector3(0, 1, 0), -hit.point.y)
       canvas.style.cursor = 'grabbing'
     } else {
       mode = 'knife'
@@ -1132,16 +1433,19 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     if (mode === 'knife') {
       knifeMove(e)
     } else if (mode === 'hold' && heldPiece) {
-      const p = bodyPoint(e.clientX, e.clientY)
-      if (!p) return
-      // Keep it on the table, within reach of the camera.
-      const target = p.add(grabOffset)
+      setRay(e.clientX, e.clientY)
+      const w = raycaster.ray.intersectPlane(holdPlane, new THREE.Vector3())
+      if (!w) return
+      const p = toBody(w)
+      // Keep it within reach of the camera.
       const center = layoutCenter()
-      const off = target.clone().sub(center)
-      const reach = 4.2
-      if (off.length() > reach) target.copy(center).add(off.setLength(reach))
-      heldPiece.tx = target.x
-      heldPiece.tz = target.y
+      const off = new THREE.Vector2(p.x - center.x, p.z - center.y)
+      if (off.length() > 4.2) {
+        off.setLength(4.2)
+        p.x = center.x + off.x
+        p.z = center.y + off.y
+      }
+      holdPoint.copy(p)
       lastMoveTime = performance.now()
     }
   }
@@ -1164,7 +1468,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     if (e.pointerId !== primaryId) return
     primaryId = -1
     const moved = Math.hypot(e.clientX - downX, e.clientY - downY)
-    const quick = performance.now() - downTime < 350
+    const quick = performance.now() - downTime < 280
 
     if (mode === 'knife') {
       // A stroke that ends inside the jelly still cuts along its line.
@@ -1176,8 +1480,8 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       const piece = heldPiece
       release()
       if (piece && moved < 8 && quick) {
-        const hit = pick(e.clientX, e.clientY)
-        if (hit) poke(hit.piece, hit.point)
+        // A tap: press the spot down and let it bounce.
+        piece.lattice.kick(holdPoint, new THREE.Vector3(0, -2.6, 0), 0.9)
       }
     }
     mode = 'none'
@@ -1188,39 +1492,71 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     e.preventDefault()
   }
 
-  // Keeps pieces from passing through each other: anything the held piece
-  // (or a piece it shoved) runs into gets pushed out of the way, and wobbles.
-  function bump() {
-    for (let i = 0; i < pieces.length; i++) {
-      for (let j = i + 1; j < pieces.length; j++) {
-        const a = pieces[i]
-        const b = pieces[j]
-        const dx = b.px.x - a.px.x
-        const dz = b.pz.x - a.pz.x
-        const reach = a.radius + b.radius
-        if (dx * dx + dz * dz > reach * reach) continue
-        const push = overlapPush(a.worldHull(), b.worldHull())
-        if (!push) continue
-        // A held piece doesn't give way; otherwise both give half.
-        const shareA = a.held ? 0 : b.held ? 1 : 0.5
-        const shareB = 1 - shareA
-        a.tx -= push.x * shareA
-        a.tz -= push.y * shareA
-        a.px.x -= push.x * shareA * 0.6
-        a.pz.x -= push.y * shareA * 0.6
-        b.tx += push.x * shareB
-        b.tz += push.y * shareB
-        b.px.x += push.x * shareB * 0.6
-        b.pz.x += push.y * shareB * 0.6
-      }
-    }
-  }
-
   canvas.addEventListener('pointerdown', onPointerDown)
   canvas.addEventListener('pointermove', onPointerMove)
   canvas.addEventListener('pointerup', onPointerUp)
   canvas.addEventListener('pointercancel', onPointerUp)
   canvas.addEventListener('contextmenu', onContextMenu)
+
+  // Pieces push each other apart where their particles get too close, so a
+  // dragged piece shoves the others instead of passing through them.
+  const BUMP = 0.16
+  function bump() {
+    if (pieces.length < 2) return
+    const cells = new Map<string, { piece: number; i: number }[]>()
+    const key = (x: number, y: number, z: number) => `${Math.floor(x / BUMP)},${Math.floor(y / BUMP)},${Math.floor(z / BUMP)}`
+    pieces.forEach((piece, pi) => {
+      const p = piece.lattice.pos
+      for (const i of piece.colliders) {
+        const k = key(p[i * 3], p[i * 3 + 1], p[i * 3 + 2])
+        let list = cells.get(k)
+        if (!list) cells.set(k, (list = []))
+        list.push({ piece: pi, i })
+      }
+    })
+    pieces.forEach((piece, pi) => {
+      const p = piece.lattice.pos
+      const pv = piece.lattice.vel
+      for (const i of piece.colliders) {
+        const x = p[i * 3]
+        const y = p[i * 3 + 1]
+        const z = p[i * 3 + 2]
+        const cx = Math.floor(x / BUMP)
+        const cy = Math.floor(y / BUMP)
+        const cz = Math.floor(z / BUMP)
+        for (let dx = -1; dx <= 1; dx++)
+          for (let dy = -1; dy <= 1; dy++)
+            for (let dz = -1; dz <= 1; dz++) {
+              const list = cells.get(`${cx + dx},${cy + dy},${cz + dz}`)
+              if (!list) continue
+              for (const other of list) {
+                if (other.piece <= pi) continue
+                const q = pieces[other.piece].lattice.pos
+                const qv = pieces[other.piece].lattice.vel
+                const j = other.i * 3
+                const ex = q[j] - x
+                const ey = q[j + 1] - y
+                const ez = q[j + 2] - z
+                const d = Math.sqrt(ex * ex + ey * ey + ez * ez)
+                if (d >= BUMP || d < 1e-6) continue
+                // Separate them and push their velocities apart a little.
+                const k = ((BUMP - d) / d) * 0.5
+                p[i * 3] -= ex * k
+                p[i * 3 + 1] -= ey * k
+                p[i * 3 + 2] -= ez * k
+                q[j] += ex * k
+                q[j + 1] += ey * k
+                q[j + 2] += ez * k
+                const kv = k * 30
+                pv[i * 3] -= ex * kv
+                pv[i * 3 + 2] -= ez * kv
+                qv[j] += ex * kv
+                qv[j + 2] += ez * kv
+              }
+            }
+      }
+    })
+  }
 
   // ---- loop
   let frame = 0
@@ -1233,11 +1569,12 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     const t = performance.now()
     const frameDt = Math.min((t - last) / 1000, 1 / 20)
     last = t
-    // Fixed small substeps keep the springs stable at any frame rate.
-    const sub = Math.max(1, Math.ceil(frameDt / (1 / 120)))
+    // Fixed small substeps keep the simulation stable at any frame rate.
+    const sub = Math.max(1, Math.ceil(frameDt / (1 / 240)))
     const dt = frameDt / sub
     for (let i = 0; i < sub; i++) update(dt)
-    if (pieces.length > 1) bump()
+    bump()
+    for (const p of pieces) p.refresh()
     placeCamera(frameDt)
     renderer.render(scene, camera)
     drawTrail()
@@ -1245,19 +1582,22 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
 
   function update(dt: number) {
     now += dt
-    time.value = now
 
     // Spin: inertia after a flick, and a slow idle turn when left alone.
     if (mode !== 'spin') {
       rotY += velY * dt
       velY *= Math.exp(-dt * 2.2)
       const idleFor = now - lastInteraction
-      if (!reducedMotion && idleFor > 4) {
-        rotY += 0.16 * Math.min(1, (idleFor - 4) / 2) * dt
-      }
+      if (!reducedMotion && idleFor > 4) rotY += 0.16 * Math.min(1, (idleFor - 4) / 2) * dt
     }
     turntable.rotation.y = rotY
     elevation += (targetElevation - elevation) * Math.min(1, dt * 8)
+
+    // The held spot rises a little while held and tracks the pointer.
+    if (heldPiece) {
+      holdLift += (GRAB_LIFT - holdLift) * Math.min(1, dt * 10)
+      heldPiece.lattice.grabTarget.set(holdPoint.x, holdPoint.y + holdLift, holdPoint.z)
+    }
 
     // Keep the pieces, however spread out, centred on the turntable (but
     // not while one is held, or it would slide out from under the finger).
@@ -1268,16 +1608,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       body.position.z += (-center.y - body.position.z) * ease
     }
 
-    // Angular acceleration of the turntable drives the twist: the jelly's
-    // top lags behind when it speeds up and runs on when it stops.
-    const w = (rotY - prevRotY) / dt
-    prevRotY = rotY
-    omega += (w - omega) * Math.min(1, dt * 25)
-    const alpha = (omega - prevOmega) / dt
-    prevOmega = omega
-    const twistForce = THREE.MathUtils.clamp(-alpha * 0.32, -60, 60)
-
-    for (const piece of pieces) piece.step(dt, twistForce)
+    for (const piece of pieces) piece.lattice.step(dt)
   }
 
   function onVisibility() {
@@ -1297,9 +1628,9 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
 
   return {
     reset() {
-      heldPiece = null
-      const whole = buildWhole()
-      whole.body.squash.v += 2.2
+      release()
+      mode = 'none'
+      buildWhole(true)
     },
     dispose() {
       running = false
@@ -1313,6 +1644,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
       resizeObserver.disconnect()
       for (const piece of pieces) piece.dispose()
       pieces = []
+      material.dispose()
       ground.geometry.dispose()
       ;(ground.material as THREE.Material).dispose()
       envMap.dispose()

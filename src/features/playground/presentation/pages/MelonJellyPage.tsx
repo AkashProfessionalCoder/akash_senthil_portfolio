@@ -63,7 +63,7 @@ export const MelonJellyPage: React.FC = () => {
           style={{ color: '#8a857b' }}
           aria-hidden={!showHint}
         >
-          Swipe to cut · Drag a piece to move it · Two fingers or right-drag to spin
+          Swipe to cut · Grab any spot and pull · Two fingers or right-drag to spin
         </p>
         <button
           type="button"
