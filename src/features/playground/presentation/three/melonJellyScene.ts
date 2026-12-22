@@ -1391,15 +1391,6 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     options.onPiecesChange?.(pieces.length)
   }
 
-  // The grab handle's hand icon, on a 24 by 24 grid.
-  const GRAB_ICON = [
-    'M18 11.5V9a2 2 0 0 0-2-2a2 2 0 0 0-2 2v1.4',
-    'M14 10V8a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2',
-    'M10 9.9V9a2 2 0 0 0-2-2a2 2 0 0 0-2 2v5',
-    'M6 14a2 2 0 0 0-2-2a2 2 0 0 0-2 2',
-    'M18 11a2 2 0 1 1 4 0v3a8 8 0 0 1-8 8h-4a8 8 0 0 1-8-8 2 2 0 1 1 4 0',
-  ].map((d) => new Path2D(d))
-
   // Knife trail points, in CSS pixels, with the time they were added.
   const trailPoints: { x: number; y: number; t: number }[] = []
 
@@ -1408,31 +1399,6 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
     const w = container.clientWidth
     const h = container.clientHeight
     trailCtx.clearRect(0, 0, w, h)
-
-    // While a piece is held, a grab handle sits on the spot being pulled.
-    if (heldPiece) {
-      body.updateMatrixWorld()
-      const at = body.localToWorld(heldPiece.lattice.grabTarget.clone()).project(camera)
-      const x = ((at.x + 1) / 2) * w
-      const y = ((1 - at.y) / 2) * h
-      trailCtx.shadowColor = 'rgba(40, 30, 20, 0.25)'
-      trailCtx.shadowBlur = 10
-      trailCtx.fillStyle = 'rgba(255, 255, 255, 0.92)'
-      trailCtx.beginPath()
-      trailCtx.arc(x, y, 18, 0, Math.PI * 2)
-      trailCtx.fill()
-      trailCtx.shadowBlur = 0
-      // A grabbing hand (the outline of Lucide's "grab" icon, ISC licence).
-      trailCtx.save()
-      trailCtx.translate(x - 10.5, y - 10.5)
-      trailCtx.scale(0.875, 0.875)
-      trailCtx.strokeStyle = 'rgba(31, 58, 44, 0.95)'
-      trailCtx.lineWidth = 2
-      trailCtx.lineCap = 'round'
-      trailCtx.lineJoin = 'round'
-      for (const d of GRAB_ICON) trailCtx.stroke(d)
-      trailCtx.restore()
-    }
 
     const life = 0.22
     while (trailPoints.length && now - trailPoints[0].t > life) trailPoints.shift()
@@ -1456,7 +1422,7 @@ export function createMelonJellyScene(container: HTMLElement, options: MelonJell
   // ---- pointer input
   //
   // Press and hold a piece (any size) without moving: after HOLD_TIME it
-  // lifts, a grab handle appears, and it follows the finger, stretching from the spot you grabbed.
+  // lifts and follows the finger, stretching from the spot you grabbed.
   // Press and move straight away: that's the knife, which cuts every piece
   // the stroke crosses from edge to edge. Two fingers spin, tilt and pinch
   // to zoom; with a mouse, a right-button or Shift drag spins and the wheel
