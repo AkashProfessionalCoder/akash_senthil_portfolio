@@ -10,4 +10,11 @@ export const playgroundExperiments: PlaygroundExperiment[] = [
     path: '/playground/melon-jelly',
     tags: ['three.js', 'Soft body', 'Shaders'],
   },
+  {
+    id: 'jank-lab',
+    title: 'Jank Lab',
+    description: 'A phone list scrolling at 60 fps. Add work to every frame, watch frames drop past the budget, then move the work off the UI thread.',
+    path: '/playground/jank-lab',
+    tags: ['Performance', 'Frame budget', 'Web Workers'],
+  },
 ]

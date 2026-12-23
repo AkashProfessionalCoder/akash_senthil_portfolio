@@ -5,6 +5,7 @@ import { GlassCard } from '@shared/components/cards/GlassCard'
 import { FadeIn } from '@shared/components/animations/FadeIn'
 import type { PlaygroundExperiment } from '../../domain/entities/playgroundEntities'
 import melonJellyThumb from '../../../../assets/playground/melon-jelly.webp'
+import jankLabThumb from '../../../../assets/playground/jank-lab.webp'
 
 interface PlaygroundSectionProps {
   experiments: PlaygroundExperiment[];
@@ -14,6 +15,7 @@ interface PlaygroundSectionProps {
 // three.js. Keyed by experiment id.
 const thumbs: Record<string, string> = {
   'melon-jelly': melonJellyThumb,
+  'jank-lab': jankLabThumb,
 }
 
 export const PlaygroundSection: React.FC<PlaygroundSectionProps> = ({ experiments }) => {
