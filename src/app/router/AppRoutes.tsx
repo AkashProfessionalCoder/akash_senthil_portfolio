@@ -1,6 +1,7 @@
 import { Routes, Route } from 'react-router-dom'
 import { Shell } from '@shared/components/layout/Shell'
 import { PortfolioPage } from '@features/portfolio/presentation/pages/PortfolioPage'
+import { HotReloadLabPage } from '@features/playground/presentation/pages/HotReloadLabPage'
 import { MelonJellyPage } from '@features/playground/presentation/pages/MelonJellyPage'
 
 // The route tree on its own, with no router implementation attached, so it
@@ -10,6 +11,7 @@ export const AppRoutes = () => {
   return (
     <Routes>
       {/* Playground experiments are full-screen, outside the site Shell */}
+      <Route path="/playground/hot-reload" element={<HotReloadLabPage />} />
       <Route path="/playground/melon-jelly" element={<MelonJellyPage />} />
       <Route path="/" element={<Shell />}>
         <Route index element={<PortfolioPage />} />

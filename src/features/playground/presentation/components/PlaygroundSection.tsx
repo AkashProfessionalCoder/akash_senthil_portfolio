@@ -4,6 +4,7 @@ import { ArrowUpRight, Sparkles } from 'lucide-react'
 import { GlassCard } from '@shared/components/cards/GlassCard'
 import { FadeIn } from '@shared/components/animations/FadeIn'
 import type { PlaygroundExperiment } from '../../domain/entities/playgroundEntities'
+import hotReloadThumb from '../../../../assets/playground/hot-reload.webp'
 import melonJellyThumb from '../../../../assets/playground/melon-jelly.webp'
 
 interface PlaygroundSectionProps {
@@ -13,6 +14,7 @@ interface PlaygroundSectionProps {
 // Card pictures: stills of each experiment, so the home page never loads
 // three.js. Keyed by experiment id.
 const thumbs: Record<string, string> = {
+  'hot-reload': hotReloadThumb,
   'melon-jelly': melonJellyThumb,
 }
 

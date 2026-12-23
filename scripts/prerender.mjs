@@ -23,6 +23,12 @@ const MARKER = '<div id="root"></div>'
 
 const EXTRA_ROUTES = [
   {
+    url: '/playground/hot-reload',
+    title: 'Hot Reload Lab · Playground | Akash Senthil',
+    description:
+      'Edit a running Flutter-style counter app and compare hot reload, hot restart and a full restart: what keeps state, what loses it, and what needs a native rebuild. A playground experiment by Akash Senthil.',
+  },
+  {
     url: '/playground/melon-jelly',
     title: 'Melon Jelly · Playground | Akash Senthil',
     description:
