@@ -28,6 +28,12 @@ const EXTRA_ROUTES = [
     description:
       'An interactive 3D jelly watermelon slice: grab any spot to stretch and fling it, and cut it into pieces with a knife. A WebGL playground experiment by Akash Senthil.',
   },
+  {
+    url: '/playground/gesture-arena',
+    title: 'Gesture Arena · Playground | Akash Senthil',
+    description:
+      "Tap, double tap, hold, swipe or pinch a phone and watch Flutter's gesture arena decide which gesture wins, with the slop and timing rules behind every call. An interactive playground by Akash Senthil.",
+  },
 ]
 
 const escapeAttr = (value) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')

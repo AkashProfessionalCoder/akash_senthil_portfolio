@@ -1,6 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
-    { "source": "/playground/melon-jelly", "destination": "/playground/melon-jelly/index.html" }
+    { "source": "/playground/melon-jelly", "destination": "/playground/melon-jelly/index.html" },
+    { "source": "/playground/gesture-arena", "destination": "/playground/gesture-arena/index.html" }
   ]
 }
