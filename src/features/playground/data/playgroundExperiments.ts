@@ -13,8 +13,8 @@ export const playgroundExperiments: PlaygroundExperiment[] = [
   {
     id: 'jank-lab',
     title: 'Jank Lab',
-    description: 'A phone list scrolling at 60 fps. Add work to every frame, watch frames drop past the budget, then move the work off the UI thread.',
+    description: 'A phone list scrolling at 60 fps. Add work to every frame, watch frames drop, and see the same jank and its fix in live Flutter, React Native, Kotlin, Java and Swift code.',
     path: '/playground/jank-lab',
-    tags: ['Performance', 'Frame budget', 'Web Workers'],
+    tags: ['Performance', 'Frame budget', 'Threads'],
   },
 ]

@@ -66,14 +66,23 @@ describe('FrameStats', () => {
     expect(s.worstMs).toBeCloseTo(33.3, 1)
   })
 
-  it('forgets old frames for worst and on time, but keeps the dropped total', () => {
+  it('forgets old frames for every readout, so they never disagree', () => {
     const stats = new FrameStats(BUDGET_60)
     let now = feed(stats, [100])
+    expect(stats.snapshot(now).dropped).toBe(5)
     now = feed(stats, Array(400).fill(BUDGET_60), now)
     const s = stats.snapshot(now)
     expect(s.worstMs).toBeCloseTo(BUDGET_60, 1)
     expect(s.onTimePct).toBe(100)
-    expect(s.dropped).toBe(5)
+    expect(s.dropped).toBe(0)
+  })
+
+  it('counts drops against the budget in force when read', () => {
+    const stats = new FrameStats(1000 / 120)
+    const now = feed(stats, Array(60).fill(16.7))
+    expect(stats.snapshot(now).dropped).toBe(60)
+    stats.budgetMs = BUDGET_60
+    expect(stats.snapshot(now).dropped).toBe(0)
   })
 
   it('walks recent frames oldest first, wrapping around the buffer', () => {

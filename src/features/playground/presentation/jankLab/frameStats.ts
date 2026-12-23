@@ -1,5 +1,6 @@
 // Frame-time bookkeeping for the Jank Lab. Pure (no DOM), so the numbers the
-// page shows can be tested without a browser.
+// page shows can be tested without a browser. Every readout except fps looks
+// at the same window, so they always describe the same frames.
 
 /** Frames a little over budget still count as on time: vsync timestamps jitter. */
 export const ON_TIME_SLACK = 1.25
@@ -38,7 +39,7 @@ export function detectRefreshRate(intervalsMs: number[]): number {
 
 export interface FrameSnapshot {
   fps: number
-  /** Dropped frames since the last reset. */
+  /** Vsyncs missed in the last STATS_WINDOW_MS. */
   dropped: number
   /** Longest frame in the last STATS_WINDOW_MS, in ms. */
   worstMs: number
@@ -55,7 +56,6 @@ export class FrameStats {
   private readonly stamps: Float64Array
   private head = 0
   private size = 0
-  private dropped = 0
 
   constructor(budgetMs = 1000 / 60, capacity = 1200) {
     this.budgetMs = budgetMs
@@ -70,13 +70,11 @@ export class FrameStats {
     this.stamps[this.head] = nowMs
     this.head = (this.head + 1) % this.capacity
     this.size = Math.min(this.size + 1, this.capacity)
-    this.dropped += missedFrames(durationMs, this.budgetMs)
   }
 
   reset(): void {
     this.head = 0
     this.size = 0
-    this.dropped = 0
   }
 
   get count(): number {
@@ -98,6 +96,7 @@ export class FrameStats {
     let frames = 0
     let onTime = 0
     let worst = 0
+    let dropped = 0
     for (let i = 0; i < this.size; i++) {
       const slot = (this.head - 1 - i + this.capacity) % this.capacity
       const age = nowMs - this.stamps[slot]
@@ -106,6 +105,7 @@ export class FrameStats {
       frames++
       if (d > worst) worst = d
       if (classifyFrame(d, this.budgetMs) === 'ok') onTime++
+      dropped += missedFrames(d, this.budgetMs)
       if (age <= 1000) {
         fpsFrames++
         fpsTime += d
@@ -113,7 +113,7 @@ export class FrameStats {
     }
     return {
       fps: fpsTime > 0 ? (fpsFrames * 1000) / fpsTime : 0,
-      dropped: this.dropped,
+      dropped,
       worstMs: worst,
       onTimePct: frames > 0 ? (onTime / frames) * 100 : 100,
       frames,

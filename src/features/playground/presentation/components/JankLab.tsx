@@ -2,10 +2,27 @@ import React, { useEffect, useId, useRef, useState } from 'react'
 import { BatteryFull, RotateCcw, Search, Signal, Wifi } from 'lucide-react'
 import { cn } from '@core/utils/cn'
 import { conversations, initials } from '../jankLab/conversations'
-import { SPIKE_MS, createJankLab, supportsWorkers, type JankLab as JankLabEngine } from '../jankLab/jankLabEngine'
+import { SPIKE_MS } from '../jankLab/budgetMath'
+import type { FrameworkId } from '../jankLab/codeSamples'
+import { createJankLab, supportsWorkers, type JankLab as JankLabEngine } from '../jankLab/jankLabEngine'
+import { BudgetMathCard } from './jankLab/BudgetMathCard'
+import { CodePad } from './jankLab/CodePad'
+import { FrameworkTable } from './jankLab/FrameworkTable'
 
 const MAX_WORK_MS = 40
-const BUDGETS = [60, 120] as const
+const BUDGETS = [60, 90, 120] as const
+
+const GLOSSARY: [string, string][] = [
+  ['Vsync', 'The moment the screen takes the next frame, 60 to 120 times a second.'],
+  ['Frame budget', 'Time between two vsyncs: 16.7 ms at 60 Hz, 8.3 ms at 120 Hz.'],
+  ['UI thread', 'The one thread that handles touches and builds each frame. Also called the main thread.'],
+  ['Dropped frame', 'A vsync where no new frame was ready, so the old one stays on screen.'],
+  ['Jank', 'The stutter you see when frames drop while something is moving.'],
+  ['Isolate, worker', 'A separate thread with its own memory, so heavy work there never blocks the UI thread.'],
+]
+
+/** The highest budget a screen of this rate can hit. */
+const budgetForScreen = (hz: number) => [...BUDGETS].reverse().find((b) => hz >= b * 0.95) ?? 60
 
 const readReducedMotion = () =>
   typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -158,12 +175,13 @@ const Phone: React.FC<{
   )
 }
 
-const Readout: React.FC<{ label: string; valueRef: React.RefObject<HTMLSpanElement | null>; initial: string }> = ({
-  label,
-  valueRef,
-  initial,
-}) => (
-  <div className="rounded-xl border border-border-subtle bg-bg-card px-3 py-2.5 sm:px-4 sm:py-3">
+const Readout: React.FC<{
+  label: string
+  hint: string
+  valueRef: React.RefObject<HTMLSpanElement | null>
+  initial: string
+}> = ({ label, hint, valueRef, initial }) => (
+  <div className="rounded-xl border border-border-subtle bg-bg-card px-3 py-2.5 sm:px-4 sm:py-3" title={hint}>
     <p className="text-[10px] sm:text-[11px] font-mono uppercase tracking-widest text-text-dim">{label}</p>
     <span ref={valueRef} className={readoutValue}>
       {initial}
@@ -191,7 +209,10 @@ export default function JankLab() {
   const [autoScroll, setAutoScroll] = useState(() => !readReducedMotion())
   const [screenHz, setScreenHz] = useState<number | null>(null)
   const [workersOk] = useState(supportsWorkers)
+  const [framework, setFramework] = useState<FrameworkId>('flutter')
   const settingsRef = useRef({ workMs, spikes, budgetHz, offload, autoScroll })
+  // Once the visitor picks a budget, a new screen reading doesn't override it.
+  const budgetPickedRef = useRef(false)
 
   useEffect(() => {
     const els = {
@@ -209,8 +230,8 @@ export default function JankLab() {
       ...settingsRef.current,
       onRefreshRate: (hz) => {
         setScreenHz(hz)
-        // Match the budget to the screen: 8.3 ms on a 120 Hz phone.
-        if (hz >= 100) setBudgetHz(120)
+        // Match the budget to the screen: 11.1 ms at 90 Hz, 8.3 ms at 120 Hz.
+        if (!budgetPickedRef.current) setBudgetHz(budgetForScreen(hz))
       },
     })
     labRef.current = lab
@@ -227,20 +248,37 @@ export default function JankLab() {
   useEffect(() => labRef.current?.setAutoScroll(autoScroll), [autoScroll])
 
   const budgetMs = 1000 / budgetHz
+  const settings = { workMs, spikes, offload, budgetHz }
 
   return (
-    <div className="grid grid-cols-[minmax(0,44%)_minmax(0,1fr)] lg:grid-cols-[300px_minmax(0,1fr)] gap-4 sm:gap-5 lg:gap-x-10 lg:gap-y-5">
-      <div className="col-start-1 row-start-1 lg:row-span-4 self-start lg:sticky lg:top-8">
+    <div className="grid grid-cols-[minmax(0,44%)_minmax(0,1fr)] lg:grid-cols-[280px_minmax(0,1fr)] gap-4 sm:gap-5 lg:gap-x-10 lg:gap-y-5">
+      <div className="col-start-1 row-start-1 lg:row-span-7 self-start lg:sticky lg:top-8">
         <Phone viewportRef={viewportRef} listRef={listRef} />
         <p className="hidden lg:block text-xs text-text-dim text-center mt-4">Drag or scroll the list too.</p>
       </div>
 
       {/* Readouts */}
-      <div className="col-start-2 row-start-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3 content-start">
-        <Readout label="FPS" valueRef={fpsRef} initial="–" />
-        <Readout label="Dropped" valueRef={droppedRef} initial="0" />
-        <Readout label="Worst frame" valueRef={worstRef} initial="–" />
-        <Readout label="On time" valueRef={onTimeRef} initial="100%" />
+      <div className="col-start-2 row-start-1 content-start">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
+          <Readout label="FPS" hint="Frames shown in the last second" valueRef={fpsRef} initial="–" />
+          <Readout
+            label="Dropped"
+            hint="Vsyncs in the last 5 seconds that showed an old frame again"
+            valueRef={droppedRef}
+            initial="0"
+          />
+          <Readout label="Worst frame" hint="Longest frame in the last 5 seconds" valueRef={worstRef} initial="–" />
+          <Readout
+            label="On time"
+            hint="Share of frames in the last 5 seconds that made the budget"
+            valueRef={onTimeRef}
+            initial="100%"
+          />
+        </div>
+        <p className="mt-2 text-[11px] text-text-dim">
+          FPS covers the last second. The others cover the last 5 seconds, so they always describe the same frames. A
+          frame a little over budget still counts as on time, because frame timings jitter by a millisecond or two.
+        </p>
       </div>
 
       {/* Frame graph */}
@@ -296,7 +334,9 @@ export default function JankLab() {
             <div>
               <p className="text-sm font-medium text-white">Frame budget</p>
               <p className="text-xs text-text-dim mt-0.5">
-                {screenHz ? `Your screen runs at ${screenHz} Hz.` : 'Measuring your screen…'}
+                {screenHz
+                  ? `Your screen runs at about ${screenHz} Hz, so a frame has ${(1000 / screenHz).toFixed(1)} ms.`
+                  : 'Measuring your screen…'}
               </p>
             </div>
             <div className="inline-flex rounded-full border border-border-glow p-0.5" role="radiogroup" aria-label="Frame budget">
@@ -310,13 +350,16 @@ export default function JankLab() {
                     aria-checked={budgetHz === hz}
                     disabled={tooFast}
                     title={tooFast ? `Your screen can't refresh at ${hz} Hz` : undefined}
-                    onClick={() => setBudgetHz(hz)}
+                    onClick={() => {
+                      budgetPickedRef.current = true
+                      setBudgetHz(hz)
+                    }}
                     className={cn(
-                      'rounded-full px-3 py-1.5 text-xs font-mono transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-40',
+                      'rounded-full px-3 py-1.5 text-xs font-mono whitespace-nowrap transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-40',
                       budgetHz === hz ? 'bg-white text-bg-primary' : 'text-text-dim hover:text-white',
                     )}
                   >
-                    {hz} Hz · {(1000 / hz).toFixed(1)} ms
+                    {hz} Hz<span className="hidden sm:inline"> · {(1000 / hz).toFixed(1)} ms</span>
                   </button>
                 )
               })}
@@ -368,8 +411,32 @@ export default function JankLab() {
         </div>
       </div>
 
+      {/* Budget math */}
+      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-4">
+        <BudgetMathCard settings={settings} />
+      </div>
+
+      {/* Code pad and threads */}
+      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-5">
+        <CodePad
+          settings={settings}
+          maxWorkMs={MAX_WORK_MS}
+          framework={framework}
+          onFramework={setFramework}
+          onWorkMs={setWorkMs}
+          onSpikes={setSpikes}
+          onOffload={setOffload}
+          offloadDisabled={!workersOk}
+        />
+      </div>
+
+      {/* Framework comparison */}
+      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-6">
+        <FrameworkTable selected={framework} onSelect={setFramework} />
+      </div>
+
       {/* What's going on */}
-      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-4 rounded-xl border border-border-subtle bg-bg-card p-4 space-y-2 text-sm text-text-dim leading-relaxed">
+      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-7 rounded-xl border border-border-subtle bg-bg-card p-4 space-y-2 text-sm text-text-dim leading-relaxed">
         <p className="text-sm font-medium text-white">What's going on</p>
         <p>
           A screen asks for a new frame every {budgetMs.toFixed(1)} ms. The UI thread has to handle input, run your
@@ -378,8 +445,17 @@ export default function JankLab() {
         </p>
         <p>
           The fix is to keep heavy work off the UI thread: an isolate in Flutter, a coroutine on a background
-          dispatcher on Android, a task off the main actor on iOS. Here it's a Web Worker.
+          dispatcher on Android, a task off the main actor on iOS. Here it's a Web Worker. It works because phones
+          have several CPU cores, so the other thread runs alongside the UI thread instead of taking turns with it.
         </p>
+        <dl className="pt-2 grid gap-x-4 gap-y-1.5 sm:grid-cols-[8rem_minmax(0,1fr)] text-xs">
+          {GLOSSARY.map(([term, meaning]) => (
+            <React.Fragment key={term}>
+              <dt className="text-white font-medium">{term}</dt>
+              <dd className="mb-1 sm:mb-0">{meaning}</dd>
+            </React.Fragment>
+          ))}
+        </dl>
       </div>
     </div>
   )

@@ -32,7 +32,7 @@ const EXTRA_ROUTES = [
     url: '/playground/jank-lab',
     title: 'Jank Lab · Playground | Akash Senthil',
     description:
-      'Watch a phone list drop frames: add real work to every frame, see the frame times break the 16.7 ms budget, then move the work off the UI thread. A playground experiment by Akash Senthil.',
+      'Watch a phone list drop frames: add real work to every frame, see the frame times break the 16.7 ms budget, and read the same jank and its fix in live Flutter, React Native, Kotlin, Java and Swift code. A playground experiment by Akash Senthil.',
   },
 ]
 

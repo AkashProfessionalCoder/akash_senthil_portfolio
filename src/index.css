@@ -384,3 +384,22 @@
 [data-theme-switching] *::after {
   transition: none !important;
 }
+
+/* Jank Lab code pad: a line the settings just changed lights up, then fades. */
+@keyframes jank-code-flash {
+  from {
+    background-color: rgba(16, 185, 129, 0.28);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+.jank-code-flash {
+  animation: jank-code-flash 1.4s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .jank-code-flash {
+    animation: none;
+    background-color: rgba(16, 185, 129, 0.12);
+  }
+}

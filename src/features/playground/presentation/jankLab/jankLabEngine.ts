@@ -1,3 +1,4 @@
+import { SPIKE_MS } from './budgetMath'
 import { spin } from './busyWork'
 import { FrameStats, classifyFrame, detectRefreshRate } from './frameStats'
 
@@ -8,8 +9,6 @@ import { FrameStats, classifyFrame, detectRefreshRate } from './frameStats'
 // this script rather than by the browser's own scrolling, because the
 // browser scrolls on another thread and would hide the jank.
 
-/** The extra frame "Spikes" adds once a second, like decoding a large image. */
-export const SPIKE_MS = 60
 const SPIKE_EVERY_MS = 1000
 /** Auto-scroll speed, in list rows per second. */
 const ROWS_PER_SECOND = 2.6
@@ -22,15 +21,17 @@ const GRAPH_MAX_MS = 66.7
 const BAR_WIDTH = 3
 const BAR_GAP = 1
 const READOUT_EVERY_MS = 250
-/** Idle frames used to measure the screen's refresh rate. */
+/** Idle frames used to measure the screen's refresh rate, re-checked as it runs. */
 const REFRESH_SAMPLES = 45
+const REFRESH_RECHECK_EVERY = 30
 
 const COLORS = {
   ok: '#10b981',
   slow: '#f59e0b',
   janky: '#ef4444',
   line: 'rgba(248, 250, 252, 0.55)',
-  label: 'rgba(248, 250, 252, 0.7)',
+  label: 'rgba(248, 250, 252, 0.8)',
+  labelBack: 'rgba(13, 14, 21, 0.85)',
 }
 
 export interface JankLabElements {
@@ -52,7 +53,7 @@ export interface JankLabOptions {
   budgetHz: number
   offload: boolean
   autoScroll: boolean
-  /** Called once the screen's refresh rate is known. */
+  /** Called when the screen's refresh rate is first known, and when it changes. */
   onRefreshRate: (hz: number) => void
 }
 
@@ -92,8 +93,10 @@ export function createJankLab(el: JankLabElements, options: JankLabOptions): Jan
   let lastSpike = 0
   let lastReadout = 0
   let lastFrameWork = 0
+  // Intervals of frames that followed a frame with no work on this thread.
   const refreshSamples: number[] = []
-  let refreshKnown = false
+  let refreshHz = 0
+  let samplesSinceCheck = 0
 
   // Background worker
   let worker: Worker | null = null
@@ -227,10 +230,14 @@ export function createJankLab(el: JankLabElements, options: JankLabOptions): Jan
     ctx.lineTo(graphWidth, y)
     ctx.stroke()
     ctx.setLineDash([])
-    ctx.fillStyle = COLORS.label
     ctx.font = '10px "Fira Code Variable", ui-monospace, monospace'
     ctx.textBaseline = 'bottom'
-    ctx.fillText(`${stats.budgetMs.toFixed(1)} ms budget`, 4, y - 3)
+    const label = `${stats.budgetMs.toFixed(1)} ms budget`
+    // A backing so the label stays readable over tall bars.
+    ctx.fillStyle = COLORS.labelBack
+    ctx.fillRect(0, y - 16, ctx.measureText(label).width + 8, 13)
+    ctx.fillStyle = COLORS.label
+    ctx.fillText(label, 4, y - 3)
     ctx.textBaseline = 'top'
     ctx.textAlign = 'right'
     ctx.fillText(`${Math.round(GRAPH_MAX_MS)} ms`, graphWidth - 2, 0)
@@ -275,11 +282,21 @@ export function createJankLab(el: JankLabElements, options: JankLabOptions): Jan
       // Skip the gap after the tab was hidden; it isn't a frame.
       if (dt > 0 && dt < 1000) {
         stats.push(dt, now)
-        if (!refreshKnown && lastFrameWork === 0) {
+        if (lastFrameWork === 0) {
           refreshSamples.push(dt)
-          if (refreshSamples.length >= REFRESH_SAMPLES) {
-            refreshKnown = true
-            options.onRefreshRate(detectRefreshRate(refreshSamples))
+          if (refreshSamples.length > REFRESH_SAMPLES) refreshSamples.shift()
+          samplesSinceCheck++
+          // Screens can change rate as they run (variable refresh, power saving).
+          if (refreshSamples.length === REFRESH_SAMPLES && (refreshHz === 0 || samplesSinceCheck >= REFRESH_RECHECK_EVERY)) {
+            samplesSinceCheck = 0
+            const hz = detectRefreshRate(refreshSamples)
+            if (hz !== refreshHz) {
+              // The first frames include the page loading, so start the
+              // readouts clean once the screen is measured.
+              if (refreshHz === 0) stats.reset()
+              refreshHz = hz
+              options.onRefreshRate(hz)
+            }
           }
         }
       }
