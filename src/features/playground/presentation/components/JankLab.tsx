@@ -18,10 +18,6 @@ const GLOSSARY: [string, string][] = [
   ['UI thread', 'The one thread that handles touches and builds each frame. Also called the main thread.'],
   ['Dropped frame', 'A vsync where no new frame was ready, so the old one stays on screen.'],
   ['Jank', 'The stutter you see when frames drop while something is moving.'],
-  [
-    'Readouts',
-    'FPS covers the last second. Dropped, Worst and On time cover the last 5 seconds. A frame a ms or two over budget still counts as on time, because frame timings jitter.',
-  ],
   ['Isolate, worker', 'A separate thread with its own memory, so heavy work there never blocks the UI thread.'],
 ]
 
@@ -33,7 +29,7 @@ const readReducedMotion = () =>
 
 // Readout colours by state, set by the frame loop through data-state.
 const readoutValue =
-  'font-mono text-base sm:text-lg lg:text-xl font-semibold tabular-nums text-white transition-colors data-[state=good]:text-[#34d399] data-[state=warn]:text-[#fbbf24] data-[state=bad]:text-[#f87171]'
+  'font-mono text-xl sm:text-2xl font-semibold tabular-nums text-white transition-colors data-[state=good]:text-[#34d399] data-[state=warn]:text-[#fbbf24] data-[state=bad]:text-[#f87171]'
 
 interface SwitchRowProps {
   label: string
@@ -185,8 +181,8 @@ const Readout: React.FC<{
   valueRef: React.RefObject<HTMLSpanElement | null>
   initial: string
 }> = ({ label, hint, valueRef, initial }) => (
-  <div className="rounded-lg border border-border-subtle bg-bg-card px-2.5 py-1.5 sm:px-3 sm:py-2" title={hint}>
-    <p className="text-[9px] sm:text-[10px] font-mono uppercase tracking-widest text-text-dim">{label}</p>
+  <div className="rounded-xl border border-border-subtle bg-bg-card px-3 py-2.5 sm:px-4 sm:py-3" title={hint}>
+    <p className="text-[10px] sm:text-[11px] font-mono uppercase tracking-widest text-text-dim">{label}</p>
     <span ref={valueRef} className={readoutValue}>
       {initial}
     </span>
@@ -255,63 +251,64 @@ export default function JankLab() {
   const settings = { workMs, spikes, offload, budgetHz }
 
   return (
-    <div className="lg:grid lg:grid-cols-[300px_minmax(0,1fr)] lg:gap-x-10 lg:items-start">
-      {/* Live panel: phone, readouts and frame graph. It stays in view while the
-          rest scrolls, as a strip across the top on phones and a column on wide screens. */}
-      <aside
-        aria-label="Live frame stats"
-        className="sticky top-0 z-20 -mx-4 sm:-mx-6 px-4 sm:px-6 py-2.5 bg-bg-primary/95 backdrop-blur-md border-b border-border-subtle lg:top-6 lg:mx-0 lg:px-0 lg:py-0 lg:bg-transparent lg:backdrop-blur-none lg:border-0"
-      >
-        <div className="flex gap-3 sm:gap-4 lg:flex-col">
-          <div className="w-[24vw] min-w-[84px] max-w-[130px] flex-shrink-0 self-start lg:self-center lg:max-w-none lg:w-[min(100%,calc((100dvh-23rem)*9/19))]">
-            <Phone viewportRef={viewportRef} listRef={listRef} />
-          </div>
+    <div className="grid grid-cols-[minmax(0,44%)_minmax(0,1fr)] lg:grid-cols-[280px_minmax(0,1fr)] gap-4 sm:gap-5 lg:gap-x-10 lg:gap-y-5">
+      <div className="col-start-1 row-start-1 self-start lg:sticky lg:top-8">
+        <Phone viewportRef={viewportRef} listRef={listRef} />
+        <p className="hidden lg:block text-xs text-text-dim text-center mt-4">Drag or scroll the list too.</p>
+      </div>
 
-          <div className="flex-1 min-w-0 flex flex-col gap-2 lg:gap-3">
-            <div className="grid grid-cols-2 gap-1.5 sm:gap-2">
-              <Readout label="FPS" hint="Frames shown in the last second" valueRef={fpsRef} initial="–" />
-              <Readout
-                label="Dropped"
-                hint="Vsyncs in the last 5 seconds that showed an old frame again"
-                valueRef={droppedRef}
-                initial="0"
-              />
-              <Readout label="Worst" hint="Longest frame in the last 5 seconds" valueRef={worstRef} initial="–" />
-              <Readout
-                label="On time"
-                hint="Share of frames in the last 5 seconds that made the budget"
-                valueRef={onTimeRef}
-                initial="100%"
-              />
-            </div>
-
-            <div className="flex-1 flex flex-col rounded-xl border border-border-subtle bg-bg-card px-2.5 py-2 sm:px-3 sm:py-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-medium text-white">Frame times</p>
-                <div className="flex items-center gap-2 text-[10px] text-text-dim font-mono">
-                  <span className="inline-flex items-center gap-1">
-                    <span className="h-1.5 w-1.5 rounded-sm bg-[#10b981]" /> ok
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="h-1.5 w-1.5 rounded-sm bg-[#f59e0b]" /> late
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="h-1.5 w-1.5 rounded-sm bg-[#ef4444]" /> janky
-                  </span>
-                </div>
-              </div>
-              <canvas ref={graphRef} className="mt-1.5 block w-full flex-1 min-h-[56px] h-14 sm:h-20 lg:h-24 lg:flex-none" aria-hidden="true" />
-            </div>
-            <p className="hidden lg:block text-[11px] text-text-dim leading-snug">
-              FPS covers the last second, the rest the last 5 seconds. Drag or scroll the list too.
-            </p>
+      {/* Right-hand sections. On phones the wrapper steps aside (display: contents)
+          and they sit in the grid beside and under the phone. On wide screens they
+          form one column, so the frame graph can stay pinned while the rest scrolls. */}
+      <div className="contents lg:flex lg:flex-col lg:gap-5 lg:col-start-2 lg:row-start-1 lg:min-w-0">
+        {/* Readouts */}
+        <div className="col-start-2 row-start-1 content-start">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
+            <Readout label="FPS" hint="Frames shown in the last second" valueRef={fpsRef} initial="–" />
+            <Readout
+              label="Dropped"
+              hint="Vsyncs in the last 5 seconds that showed an old frame again"
+              valueRef={droppedRef}
+              initial="0"
+            />
+            <Readout label="Worst frame" hint="Longest frame in the last 5 seconds" valueRef={worstRef} initial="–" />
+            <Readout
+              label="On time"
+              hint="Share of frames in the last 5 seconds that made the budget"
+              valueRef={onTimeRef}
+              initial="100%"
+            />
           </div>
+          <p className="mt-2 text-[11px] text-text-dim">
+            FPS covers the last second. The others cover the last 5 seconds, so they always describe the same frames. A
+            frame a little over budget still counts as on time, because frame timings jitter by a millisecond or two.
+          </p>
         </div>
-      </aside>
 
-      <div className="mt-5 lg:mt-0 space-y-4 sm:space-y-5">
+        {/* Frame graph, pinned to the top of the window on wide screens */}
+        <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-2 rounded-xl border border-border-subtle bg-bg-card p-4 lg:sticky lg:top-4 lg:z-10 lg:bg-bg-secondary lg:shadow-xl lg:shadow-black/50 lg:before:content-[''] lg:before:absolute lg:before:-top-5 lg:before:-inset-x-px lg:before:h-5 lg:before:bg-bg-primary">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <p className="text-sm font-medium text-white">Frame times</p>
+            <div className="flex items-center gap-3 text-[11px] text-text-dim font-mono">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-sm bg-[#10b981]" /> on time
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-sm bg-[#f59e0b]" /> 1 late
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-sm bg-[#ef4444]" /> janky
+              </span>
+            </div>
+          </div>
+          <canvas ref={graphRef} className="mt-3 block w-full h-28 sm:h-36" aria-hidden="true" />
+          <p className="mt-2 text-xs text-text-dim">
+            One bar per frame, newest on the right. Bars above the line missed the {budgetMs.toFixed(1)} ms budget.
+          </p>
+        </div>
+
         {/* Controls */}
-        <div className="rounded-xl border border-border-subtle bg-bg-card px-4 py-3">
+        <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-3 rounded-xl border border-border-subtle bg-bg-card px-4 py-3">
           <div className="py-3">
             <div className="flex items-baseline justify-between gap-3">
               <label htmlFor="jank-work" className="text-sm font-medium text-white">
@@ -419,12 +416,12 @@ export default function JankLab() {
         </div>
 
         {/* Budget math */}
-        <div>
+        <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-4">
           <BudgetMathCard settings={settings} />
         </div>
 
         {/* Code pad and threads */}
-        <div>
+        <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-5">
           <CodePad
             settings={settings}
             maxWorkMs={MAX_WORK_MS}
@@ -438,12 +435,12 @@ export default function JankLab() {
         </div>
 
         {/* Framework comparison */}
-        <div>
+        <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-6">
           <FrameworkTable selected={framework} onSelect={setFramework} />
         </div>
 
         {/* What's going on */}
-        <div className="rounded-xl border border-border-subtle bg-bg-card p-4 space-y-2 text-sm text-text-dim leading-relaxed">
+        <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-7 rounded-xl border border-border-subtle bg-bg-card p-4 space-y-2 text-sm text-text-dim leading-relaxed">
           <p className="text-sm font-medium text-white">What's going on</p>
           <p>
             A screen asks for a new frame every {budgetMs.toFixed(1)} ms. The UI thread has to handle input, run your
