@@ -18,6 +18,10 @@ const GLOSSARY: [string, string][] = [
   ['UI thread', 'The one thread that handles touches and builds each frame. Also called the main thread.'],
   ['Dropped frame', 'A vsync where no new frame was ready, so the old one stays on screen.'],
   ['Jank', 'The stutter you see when frames drop while something is moving.'],
+  [
+    'Readouts',
+    'FPS covers the last second. Dropped, Worst and On time cover the last 5 seconds. A frame a ms or two over budget still counts as on time, because frame timings jitter.',
+  ],
   ['Isolate, worker', 'A separate thread with its own memory, so heavy work there never blocks the UI thread.'],
 ]
 
@@ -29,7 +33,7 @@ const readReducedMotion = () =>
 
 // Readout colours by state, set by the frame loop through data-state.
 const readoutValue =
-  'font-mono text-xl sm:text-2xl font-semibold tabular-nums text-white transition-colors data-[state=good]:text-[#34d399] data-[state=warn]:text-[#fbbf24] data-[state=bad]:text-[#f87171]'
+  'font-mono text-base sm:text-lg lg:text-xl font-semibold tabular-nums text-white transition-colors data-[state=good]:text-[#34d399] data-[state=warn]:text-[#fbbf24] data-[state=bad]:text-[#f87171]'
 
 interface SwitchRowProps {
   label: string
@@ -181,8 +185,8 @@ const Readout: React.FC<{
   valueRef: React.RefObject<HTMLSpanElement | null>
   initial: string
 }> = ({ label, hint, valueRef, initial }) => (
-  <div className="rounded-xl border border-border-subtle bg-bg-card px-3 py-2.5 sm:px-4 sm:py-3" title={hint}>
-    <p className="text-[10px] sm:text-[11px] font-mono uppercase tracking-widest text-text-dim">{label}</p>
+  <div className="rounded-lg border border-border-subtle bg-bg-card px-2.5 py-1.5 sm:px-3 sm:py-2" title={hint}>
+    <p className="text-[9px] sm:text-[10px] font-mono uppercase tracking-widest text-text-dim">{label}</p>
     <span ref={valueRef} className={readoutValue}>
       {initial}
     </span>
@@ -251,211 +255,215 @@ export default function JankLab() {
   const settings = { workMs, spikes, offload, budgetHz }
 
   return (
-    <div className="grid grid-cols-[minmax(0,44%)_minmax(0,1fr)] lg:grid-cols-[280px_minmax(0,1fr)] gap-4 sm:gap-5 lg:gap-x-10 lg:gap-y-5">
-      <div className="col-start-1 row-start-1 lg:row-span-7 self-start lg:sticky lg:top-8">
-        <Phone viewportRef={viewportRef} listRef={listRef} />
-        <p className="hidden lg:block text-xs text-text-dim text-center mt-4">Drag or scroll the list too.</p>
-      </div>
-
-      {/* Readouts */}
-      <div className="col-start-2 row-start-1 content-start">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
-          <Readout label="FPS" hint="Frames shown in the last second" valueRef={fpsRef} initial="–" />
-          <Readout
-            label="Dropped"
-            hint="Vsyncs in the last 5 seconds that showed an old frame again"
-            valueRef={droppedRef}
-            initial="0"
-          />
-          <Readout label="Worst frame" hint="Longest frame in the last 5 seconds" valueRef={worstRef} initial="–" />
-          <Readout
-            label="On time"
-            hint="Share of frames in the last 5 seconds that made the budget"
-            valueRef={onTimeRef}
-            initial="100%"
-          />
-        </div>
-        <p className="mt-2 text-[11px] text-text-dim">
-          FPS covers the last second. The others cover the last 5 seconds, so they always describe the same frames. A
-          frame a little over budget still counts as on time, because frame timings jitter by a millisecond or two.
-        </p>
-      </div>
-
-      {/* Frame graph */}
-      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-2 rounded-xl border border-border-subtle bg-bg-card p-4">
-        <div className="flex items-center justify-between gap-3 flex-wrap">
-          <p className="text-sm font-medium text-white">Frame times</p>
-          <div className="flex items-center gap-3 text-[11px] text-text-dim font-mono">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-sm bg-[#10b981]" /> on time
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-sm bg-[#f59e0b]" /> 1 late
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-sm bg-[#ef4444]" /> janky
-            </span>
+    <div className="lg:grid lg:grid-cols-[300px_minmax(0,1fr)] lg:gap-x-10 lg:items-start">
+      {/* Live panel: phone, readouts and frame graph. It stays in view while the
+          rest scrolls, as a strip across the top on phones and a column on wide screens. */}
+      <aside
+        aria-label="Live frame stats"
+        className="sticky top-0 z-20 -mx-4 sm:-mx-6 px-4 sm:px-6 py-2.5 bg-bg-primary/95 backdrop-blur-md border-b border-border-subtle lg:top-6 lg:mx-0 lg:px-0 lg:py-0 lg:bg-transparent lg:backdrop-blur-none lg:border-0"
+      >
+        <div className="flex gap-3 sm:gap-4 lg:flex-col">
+          <div className="w-[24vw] min-w-[84px] max-w-[130px] flex-shrink-0 self-start lg:self-center lg:max-w-none lg:w-[min(100%,calc((100dvh-23rem)*9/19))]">
+            <Phone viewportRef={viewportRef} listRef={listRef} />
           </div>
-        </div>
-        <canvas ref={graphRef} className="mt-3 block w-full h-28 sm:h-36" aria-hidden="true" />
-        <p className="mt-2 text-xs text-text-dim">
-          One bar per frame, newest on the right. Bars above the line missed the {budgetMs.toFixed(1)} ms budget.
-        </p>
-      </div>
 
-      {/* Controls */}
-      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-3 rounded-xl border border-border-subtle bg-bg-card px-4 py-3">
-        <div className="py-3">
-          <div className="flex items-baseline justify-between gap-3">
-            <label htmlFor="jank-work" className="text-sm font-medium text-white">
-              Work per frame
-            </label>
-            <span className="font-mono text-sm tabular-nums text-white">{workMs} ms</span>
-          </div>
-          <p className="text-xs text-text-dim mt-0.5">Real CPU work on the UI thread, every frame.</p>
-          <input
-            id="jank-work"
-            type="range"
-            min={0}
-            max={MAX_WORK_MS}
-            step={1}
-            value={workMs}
-            onChange={(e) => setWorkMs(Number(e.target.value))}
-            className="mt-3 w-full h-8 cursor-pointer accent-[#10b981]"
-          />
-          <div className="flex justify-between text-[10px] font-mono text-text-dim">
-            <span>0 ms</span>
-            <span>{MAX_WORK_MS} ms</span>
-          </div>
-        </div>
-
-        <div className="py-3 border-t border-border-subtle">
-          <div className="flex items-center justify-between gap-3 flex-wrap">
-            <div>
-              <p className="text-sm font-medium text-white">Frame budget</p>
-              <p className="text-xs text-text-dim mt-0.5">
-                {screenHz
-                  ? `Your screen runs at about ${screenHz} Hz, so a frame has ${(1000 / screenHz).toFixed(1)} ms.`
-                  : 'Measuring your screen…'}
-              </p>
+          <div className="flex-1 min-w-0 flex flex-col gap-2 lg:gap-3">
+            <div className="grid grid-cols-2 gap-1.5 sm:gap-2">
+              <Readout label="FPS" hint="Frames shown in the last second" valueRef={fpsRef} initial="–" />
+              <Readout
+                label="Dropped"
+                hint="Vsyncs in the last 5 seconds that showed an old frame again"
+                valueRef={droppedRef}
+                initial="0"
+              />
+              <Readout label="Worst" hint="Longest frame in the last 5 seconds" valueRef={worstRef} initial="–" />
+              <Readout
+                label="On time"
+                hint="Share of frames in the last 5 seconds that made the budget"
+                valueRef={onTimeRef}
+                initial="100%"
+              />
             </div>
-            <div className="inline-flex rounded-full border border-border-glow p-0.5" role="radiogroup" aria-label="Frame budget">
-              {BUDGETS.map((hz) => {
-                const tooFast = screenHz !== null && screenHz < hz * 0.9
-                return (
-                  <button
-                    key={hz}
-                    type="button"
-                    role="radio"
-                    aria-checked={budgetHz === hz}
-                    disabled={tooFast}
-                    title={tooFast ? `Your screen can't refresh at ${hz} Hz` : undefined}
-                    onClick={() => {
-                      budgetPickedRef.current = true
-                      setBudgetHz(hz)
-                    }}
-                    className={cn(
-                      'rounded-full px-3 py-1.5 text-xs font-mono whitespace-nowrap transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-40',
-                      budgetHz === hz ? 'bg-white text-bg-primary' : 'text-text-dim hover:text-white',
-                    )}
-                  >
-                    {hz} Hz<span className="hidden sm:inline"> · {(1000 / hz).toFixed(1)} ms</span>
-                  </button>
-                )
-              })}
+
+            <div className="flex-1 flex flex-col rounded-xl border border-border-subtle bg-bg-card px-2.5 py-2 sm:px-3 sm:py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-white">Frame times</p>
+                <div className="flex items-center gap-2 text-[10px] text-text-dim font-mono">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-1.5 w-1.5 rounded-sm bg-[#10b981]" /> ok
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-1.5 w-1.5 rounded-sm bg-[#f59e0b]" /> late
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-1.5 w-1.5 rounded-sm bg-[#ef4444]" /> janky
+                  </span>
+                </div>
+              </div>
+              <canvas ref={graphRef} className="mt-1.5 block w-full flex-1 min-h-[56px] h-14 sm:h-20 lg:h-24 lg:flex-none" aria-hidden="true" />
+            </div>
+            <p className="hidden lg:block text-[11px] text-text-dim leading-snug">
+              FPS covers the last second, the rest the last 5 seconds. Drag or scroll the list too.
+            </p>
+          </div>
+        </div>
+      </aside>
+
+      <div className="mt-5 lg:mt-0 space-y-4 sm:space-y-5">
+        {/* Controls */}
+        <div className="rounded-xl border border-border-subtle bg-bg-card px-4 py-3">
+          <div className="py-3">
+            <div className="flex items-baseline justify-between gap-3">
+              <label htmlFor="jank-work" className="text-sm font-medium text-white">
+                Work per frame
+              </label>
+              <span className="font-mono text-sm tabular-nums text-white">{workMs} ms</span>
+            </div>
+            <p className="text-xs text-text-dim mt-0.5">Real CPU work on the UI thread, every frame.</p>
+            <input
+              id="jank-work"
+              type="range"
+              min={0}
+              max={MAX_WORK_MS}
+              step={1}
+              value={workMs}
+              onChange={(e) => setWorkMs(Number(e.target.value))}
+              className="mt-3 w-full h-8 cursor-pointer accent-[#10b981]"
+            />
+            <div className="flex justify-between text-[10px] font-mono text-text-dim">
+              <span>0 ms</span>
+              <span>{MAX_WORK_MS} ms</span>
             </div>
           </div>
+
+          <div className="py-3 border-t border-border-subtle">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <p className="text-sm font-medium text-white">Frame budget</p>
+                <p className="text-xs text-text-dim mt-0.5">
+                  {screenHz
+                    ? `Your screen runs at about ${screenHz} Hz, so a frame has ${(1000 / screenHz).toFixed(1)} ms.`
+                    : 'Measuring your screen…'}
+                </p>
+              </div>
+              <div className="inline-flex rounded-full border border-border-glow p-0.5" role="radiogroup" aria-label="Frame budget">
+                {BUDGETS.map((hz) => {
+                  const tooFast = screenHz !== null && screenHz < hz * 0.9
+                  return (
+                    <button
+                      key={hz}
+                      type="button"
+                      role="radio"
+                      aria-checked={budgetHz === hz}
+                      disabled={tooFast}
+                      title={tooFast ? `Your screen can't refresh at ${hz} Hz` : undefined}
+                      onClick={() => {
+                        budgetPickedRef.current = true
+                        setBudgetHz(hz)
+                      }}
+                      className={cn(
+                        'rounded-full px-3 py-1.5 text-xs font-mono whitespace-nowrap transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-40',
+                        budgetHz === hz ? 'bg-white text-bg-primary' : 'text-text-dim hover:text-white',
+                      )}
+                    >
+                      {hz} Hz<span className="hidden sm:inline"> · {(1000 / hz).toFixed(1)} ms</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div className="border-t border-border-subtle">
+            <SwitchRow
+              label="Spikes"
+              hint={`One extra ${SPIKE_MS} ms frame every second, like decoding a big image.`}
+              checked={spikes}
+              onChange={setSpikes}
+            />
+          </div>
+          <div className="border-t border-border-subtle">
+            <SwitchRow
+              label="Move work off the UI thread"
+              hint={
+                workersOk
+                  ? 'Same work, done in a background worker. The list stays smooth.'
+                  : "This browser can't run background workers."
+              }
+              checked={offload}
+              disabled={!workersOk}
+              onChange={setOffload}
+            />
+            <p className={cn('pb-3 -mt-1 text-xs font-mono text-text-dim', !offload && 'hidden')}>
+              Background jobs done: <span ref={jobsRef} className="text-white tabular-nums">0</span>
+            </p>
+          </div>
+          <div className="border-t border-border-subtle">
+            <SwitchRow
+              label="Auto-scroll"
+              hint="Keeps the list moving so every dropped frame shows."
+              checked={autoScroll}
+              onChange={setAutoScroll}
+            />
+          </div>
+          <div className="border-t border-border-subtle pt-3 pb-1">
+            <button
+              type="button"
+              onClick={() => labRef.current?.resetStats()}
+              className="inline-flex items-center gap-2 rounded-full border border-border-glow px-4 py-2 text-sm text-white hover:bg-white/5 transition-colors cursor-pointer"
+            >
+              <RotateCcw size={14} />
+              Reset stats
+            </button>
+          </div>
         </div>
 
-        <div className="border-t border-border-subtle">
-          <SwitchRow
-            label="Spikes"
-            hint={`One extra ${SPIKE_MS} ms frame every second, like decoding a big image.`}
-            checked={spikes}
-            onChange={setSpikes}
+        {/* Budget math */}
+        <div>
+          <BudgetMathCard settings={settings} />
+        </div>
+
+        {/* Code pad and threads */}
+        <div>
+          <CodePad
+            settings={settings}
+            maxWorkMs={MAX_WORK_MS}
+            framework={framework}
+            onFramework={setFramework}
+            onWorkMs={setWorkMs}
+            onSpikes={setSpikes}
+            onOffload={setOffload}
+            offloadDisabled={!workersOk}
           />
         </div>
-        <div className="border-t border-border-subtle">
-          <SwitchRow
-            label="Move work off the UI thread"
-            hint={
-              workersOk
-                ? 'Same work, done in a background worker. The list stays smooth.'
-                : "This browser can't run background workers."
-            }
-            checked={offload}
-            disabled={!workersOk}
-            onChange={setOffload}
-          />
-          <p className={cn('pb-3 -mt-1 text-xs font-mono text-text-dim', !offload && 'hidden')}>
-            Background jobs done: <span ref={jobsRef} className="text-white tabular-nums">0</span>
+
+        {/* Framework comparison */}
+        <div>
+          <FrameworkTable selected={framework} onSelect={setFramework} />
+        </div>
+
+        {/* What's going on */}
+        <div className="rounded-xl border border-border-subtle bg-bg-card p-4 space-y-2 text-sm text-text-dim leading-relaxed">
+          <p className="text-sm font-medium text-white">What's going on</p>
+          <p>
+            A screen asks for a new frame every {budgetMs.toFixed(1)} ms. The UI thread has to handle input, run your
+            code and lay out the frame inside that budget. When it runs late, the screen shows the old frame again and the
+            scroll jumps to catch up. That's jank.
           </p>
+          <p>
+            The fix is to keep heavy work off the UI thread: an isolate in Flutter, a coroutine on a background
+            dispatcher on Android, a task off the main actor on iOS. Here it's a Web Worker. It works because phones
+            have several CPU cores, so the other thread runs alongside the UI thread instead of taking turns with it.
+          </p>
+          <dl className="pt-2 grid gap-x-4 gap-y-1.5 sm:grid-cols-[8rem_minmax(0,1fr)] text-xs">
+            {GLOSSARY.map(([term, meaning]) => (
+              <React.Fragment key={term}>
+                <dt className="text-white font-medium">{term}</dt>
+                <dd className="mb-1 sm:mb-0">{meaning}</dd>
+              </React.Fragment>
+            ))}
+          </dl>
         </div>
-        <div className="border-t border-border-subtle">
-          <SwitchRow
-            label="Auto-scroll"
-            hint="Keeps the list moving so every dropped frame shows."
-            checked={autoScroll}
-            onChange={setAutoScroll}
-          />
-        </div>
-        <div className="border-t border-border-subtle pt-3 pb-1">
-          <button
-            type="button"
-            onClick={() => labRef.current?.resetStats()}
-            className="inline-flex items-center gap-2 rounded-full border border-border-glow px-4 py-2 text-sm text-white hover:bg-white/5 transition-colors cursor-pointer"
-          >
-            <RotateCcw size={14} />
-            Reset stats
-          </button>
-        </div>
-      </div>
-
-      {/* Budget math */}
-      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-4">
-        <BudgetMathCard settings={settings} />
-      </div>
-
-      {/* Code pad and threads */}
-      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-5">
-        <CodePad
-          settings={settings}
-          maxWorkMs={MAX_WORK_MS}
-          framework={framework}
-          onFramework={setFramework}
-          onWorkMs={setWorkMs}
-          onSpikes={setSpikes}
-          onOffload={setOffload}
-          offloadDisabled={!workersOk}
-        />
-      </div>
-
-      {/* Framework comparison */}
-      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-6">
-        <FrameworkTable selected={framework} onSelect={setFramework} />
-      </div>
-
-      {/* What's going on */}
-      <div className="col-span-2 lg:col-span-1 lg:col-start-2 row-start-7 rounded-xl border border-border-subtle bg-bg-card p-4 space-y-2 text-sm text-text-dim leading-relaxed">
-        <p className="text-sm font-medium text-white">What's going on</p>
-        <p>
-          A screen asks for a new frame every {budgetMs.toFixed(1)} ms. The UI thread has to handle input, run your
-          code and lay out the frame inside that budget. When it runs late, the screen shows the old frame again and the
-          scroll jumps to catch up. That's jank.
-        </p>
-        <p>
-          The fix is to keep heavy work off the UI thread: an isolate in Flutter, a coroutine on a background
-          dispatcher on Android, a task off the main actor on iOS. Here it's a Web Worker. It works because phones
-          have several CPU cores, so the other thread runs alongside the UI thread instead of taking turns with it.
-        </p>
-        <dl className="pt-2 grid gap-x-4 gap-y-1.5 sm:grid-cols-[8rem_minmax(0,1fr)] text-xs">
-          {GLOSSARY.map(([term, meaning]) => (
-            <React.Fragment key={term}>
-              <dt className="text-white font-medium">{term}</dt>
-              <dd className="mb-1 sm:mb-0">{meaning}</dd>
-            </React.Fragment>
-          ))}
-        </dl>
       </div>
     </div>
   )

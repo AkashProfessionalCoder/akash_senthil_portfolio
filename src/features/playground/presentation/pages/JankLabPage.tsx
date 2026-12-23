@@ -10,8 +10,11 @@ export const JankLabPage: React.FC = () => {
   useEffect(() => {
     const previousTitle = document.title
     document.title = 'Jank Lab · Playground | Akash Senthil'
+    // Lets the live panel stick while the page scrolls (see index.css).
+    document.documentElement.classList.add('jank-lab-page')
     return () => {
       document.title = previousTitle
+      document.documentElement.classList.remove('jank-lab-page')
     }
   }, [])
 

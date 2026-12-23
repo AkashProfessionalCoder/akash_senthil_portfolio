@@ -385,6 +385,16 @@
   transition: none !important;
 }
 
+/*
+ * Jank Lab: html and body both have overflow-x: hidden, which makes body a
+ * scroll container that never scrolls, so position: sticky never sticks.
+ * clip hides sideways overflow the same way without that side effect.
+ */
+html.jank-lab-page,
+html.jank-lab-page body {
+  overflow-x: clip;
+}
+
 /* Jank Lab code pad: a line the settings just changed lights up, then fades. */
 @keyframes jank-code-flash {
   from {
