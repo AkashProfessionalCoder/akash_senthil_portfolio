@@ -10,8 +10,18 @@ export const GestureArenaPage: React.FC = () => {
   useEffect(() => {
     const previousTitle = document.title
     document.title = 'Gesture Arena · Playground | Akash Senthil'
+    // html and body set overflow-x: hidden, which makes body a scroll
+    // container that never scrolls, so position: sticky never sticks. clip
+    // hides sideways overflow the same way without that side effect.
+    const html = document.documentElement
+    const body = document.body
+    const previousOverflow = [html.style.overflowX, body.style.overflowX]
+    html.style.overflowX = 'clip'
+    body.style.overflowX = 'clip'
     return () => {
       document.title = previousTitle
+      html.style.overflowX = previousOverflow[0]
+      body.style.overflowX = previousOverflow[1]
     }
   }, [])
 

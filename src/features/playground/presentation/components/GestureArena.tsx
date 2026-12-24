@@ -583,7 +583,8 @@ export default function GestureArena() {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[300px_minmax(0,1fr)] gap-5 lg:gap-x-10">
       {/* Phone */}
-      <div className="lg:row-span-6 self-start lg:sticky lg:top-6 w-full max-w-[250px] sm:max-w-[300px] mx-auto">
+      {/* Pinned beside the panel on wide screens, sized to fit the window */}
+      <div className="lg:row-span-6 self-start lg:sticky lg:top-6 w-full max-w-[250px] sm:max-w-[300px] lg:max-w-[min(300px,calc((100dvh-7rem)*0.5))] mx-auto">
         <Phone
           surfaceRef={surfaceRef}
           cardRef={cardRef}
