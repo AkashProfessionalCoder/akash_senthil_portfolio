@@ -10,4 +10,11 @@ export const playgroundExperiments: PlaygroundExperiment[] = [
     path: '/playground/melon-jelly',
     tags: ['three.js', 'Soft body', 'Shaders'],
   },
+  {
+    id: 'gesture-arena',
+    title: 'Gesture Arena',
+    description: 'Tap, double tap, hold, swipe or pinch a phone and watch Flutter\'s gesture recognizers fight over your finger, live, with the reason each one wins or drops out.',
+    path: '/playground/gesture-arena',
+    tags: ['Flutter', 'Gestures', 'Interactive'],
+  },
 ]

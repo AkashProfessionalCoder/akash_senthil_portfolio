@@ -2,6 +2,7 @@ import { Routes, Route } from 'react-router-dom'
 import { Shell } from '@shared/components/layout/Shell'
 import { PortfolioPage } from '@features/portfolio/presentation/pages/PortfolioPage'
 import { MelonJellyPage } from '@features/playground/presentation/pages/MelonJellyPage'
+import { GestureArenaPage } from '@features/playground/presentation/pages/GestureArenaPage'
 
 // The route tree on its own, with no router implementation attached, so it
 // can be mounted under a BrowserRouter in the browser (AppRouter.tsx) and
@@ -11,6 +12,7 @@ export const AppRoutes = () => {
     <Routes>
       {/* Playground experiments are full-screen, outside the site Shell */}
       <Route path="/playground/melon-jelly" element={<MelonJellyPage />} />
+      <Route path="/playground/gesture-arena" element={<GestureArenaPage />} />
       <Route path="/" element={<Shell />}>
         <Route index element={<PortfolioPage />} />
         {/* Future routes like blog, admin, etc. will go here */}
